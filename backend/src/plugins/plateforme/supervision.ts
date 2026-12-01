@@ -26,6 +26,9 @@ export const LATENCY_P95_ALERT_MS = 2000;
 export const ALERT_WINDOW_MIN = 15;
 export const MIN_REQUESTS_FOR_ALERT = 20;
 const BUCKETS_MS = [50, 100, 250, 500, 1000, 2000, 5000];
+/** Détection automatique : auteur système et seuil d'escalade S2 (par défaut — à confirmer). */
+const DETECTEUR = 'detection-automatique';
+export const SEUIL_ESCALADE = 20;
 
 interface RouteStat { method: string; route: string; count: number; errors5xx: number; errors4xx: number; sumMs: number; buckets: number[] }
 interface Sample { t: number; ms: number; status: number }
@@ -40,6 +43,8 @@ export interface OpsIncident {
   restored?: { by: string; at: string; action: string };
   closed?: { by: string; at: string; rootCause: string; postMortemSha256: string };
   timeline: { at: string; by: string; step: string; note?: string }[];
+  /** Détection automatique (01/12/2026) : empreinte du défaut, nombre d'occurrences, dernière occurrence. */
+  detection?: { empreinte: string; occurrences: number; derniere: string; source: 'ERREUR_SERVEUR' | 'TACHE_PLANIFIEE' | 'BOUCLIER' };
 }
 export interface OnCallShift { id: string; userId: string; level: 'PRINCIPAL' | 'SECOURS'; from: string; to: string; createdBy: string }
 
@@ -69,6 +74,15 @@ export class SupervisionService {
 
   constructor(private readonly ctx: AppContext) {
     this.startedAt = ctx.clock.now().getTime();
+    // Tâche planifiée en échec (journalisée et alertée par core/jobs) : même circuit d'incident.
+    ctx.alerts.alerts.onWrite((a) => {
+      if (a.type === 'TACHE_PLANIFIEE_EN_ECHEC') {
+        const job = String(a.context.job ?? 'tache');
+        this.detecter({ empreinte: `TACHE|${job}`, title: `Tâche planifiée en échec : ${job}`, service: 'planificateur', severity: 'S3', source: 'TACHE_PLANIFIEE' });
+      }
+    });
+    // Bouclier applicatif : premier blocage du jour ⇒ incident de sécurité.
+    ctx.bouclier?.brancherIncident((x) => { this.detecter({ ...x, source: 'BOUCLIER' }); });
   }
 
   private now() { return this.ctx.clock.now().toISOString(); }
@@ -78,6 +92,8 @@ export class SupervisionService {
     app.addHook('onResponse', async (req, reply) => {
       const route = req.routeOptions.url ?? 'ROUTE_INCONNUE';
       this.record(req.method, route, reply.statusCode, reply.elapsedTime);
+      // Toute erreur serveur ouvre (ou complète) un incident d'exploitation, sans attendre qu'une personne le déclare.
+      if (reply.statusCode >= 500) this.detecter({ empreinte: `HTTP5XX|${req.method} ${route}`, title: `Erreurs serveur sur ${req.method} ${route}`, service: route.split('/')[2] ?? 'api', severity: 'S3', source: 'ERREUR_SERVEUR', requete: req.id });
     });
   }
 
@@ -169,6 +185,33 @@ export class SupervisionService {
     this.ctx.alerts.raise({ type: 'INCIDENT_EXPLOITATION', severity: input.severity === 'S1' ? 'CRITICAL' : input.severity === 'S2' ? 'HIGH' : 'MEDIUM', source: 'plateforme:supervision', detail: `${i.id} — ${i.title} (${i.service}, ${i.severity})`, context: { incidentId: i.id, astreinte: recipients.map((u) => u.id) }, notifyRoles: ['R27', 'R28'] });
     this.ctx.audit.append({ actor: actorOf(user), action: 'plateforme.incident.declared', resourceType: 'ops_incident', resourceId: i.id, details: { severity: i.severity, service: i.service, onCall: recipients.map((u) => u.id) } });
     return { incident: i, notified: recipients.map((u) => u.id) };
+  }
+
+  /**
+   * Détection automatique (01/12/2026) : un défaut identifié par son empreinte ouvre UN incident (circuit habituel :
+   * alerte à l'astreinte, puis prise en charge, rétablissement et clôture motivée par une personne) ; ses répétitions
+   * s'ajoutent au même incident tant qu'il n'est pas clos, et l'élèvent en S2 au-delà de 20 occurrences (à confirmer).
+   * Aucune donnée personnelle : gabarit de route, code, identifiant de requête.
+   */
+  detecter(input: { empreinte: string; title: string; service: string; severity: Severity; source: NonNullable<OpsIncident['detection']>['source']; requete?: string }) {
+    const at = this.now();
+    const ouvert = this.incidents.findOne((i) => i.detection?.empreinte === input.empreinte && i.status !== 'CLOS');
+    if (ouvert) {
+      const occ = ouvert.detection!.occurrences + 1;
+      const escalade = occ === SEUIL_ESCALADE && ouvert.severity !== 'S1' && ouvert.severity !== 'S2';
+      const maj: OpsIncident = { ...ouvert, severity: escalade ? 'S2' : ouvert.severity, detection: { ...ouvert.detection!, occurrences: occ, derniere: at }, timeline: escalade ? [...ouvert.timeline, { at, by: DETECTEUR, step: 'ESCALADE', note: `${occ} occurrences : sévérité S2` }] : ouvert.timeline };
+      this.incidents.update(maj);
+      if (escalade) this.ctx.alerts.raise({ type: 'INCIDENT_EXPLOITATION', severity: 'HIGH', source: 'plateforme:supervision', detail: `${maj.id} — ${maj.title} : ${occ} occurrences`, context: { incidentId: maj.id }, notifyRoles: ['R27', 'R28'] });
+      return maj;
+    }
+    const i = this.incidents.insert({
+      id: this.ids.next('INC-EXP'), title: input.title, service: input.service, severity: input.severity, detectedAt: at, declaredBy: DETECTEUR, declaredAt: at,
+      status: 'DECLARE', timeline: [{ at, by: DETECTEUR, step: 'DECLARE', note: `Détection automatique${input.requete ? ` (requête ${input.requete})` : ''}` }],
+      detection: { empreinte: input.empreinte, occurrences: 1, derniere: at, source: input.source },
+    });
+    this.ctx.alerts.raise({ type: 'INCIDENT_EXPLOITATION', severity: input.severity === 'S1' ? 'CRITICAL' : input.severity === 'S2' ? 'HIGH' : 'MEDIUM', source: 'plateforme:supervision', detail: `${i.id} — ${i.title} (${i.service}, ${i.severity}, détection automatique)`, context: { incidentId: i.id }, notifyRoles: ['R27', 'R28'] });
+    this.ctx.audit.append({ actor: { kind: 'system', id: DETECTEUR }, action: 'plateforme.incident.detected', resourceType: 'ops_incident', resourceId: i.id, details: { empreinte: input.empreinte, source: input.source, severity: i.severity } });
+    return i;
   }
 
   private incident(id: string) {

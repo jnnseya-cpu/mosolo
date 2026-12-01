@@ -2270,3 +2270,27 @@ garder exactement le comportement v3 (champs internes complétés) ; le message 
 est conservé. Format des erreurs inchangé (RFC 9457, `VALIDATION_ERROR`, liste des champs). Tous les tests verts ;
 `npm audit --omit=dev --audit-level=high` : 0 vulnérabilité. Rien n'est retiré.
 
+## I.72 Détection et correction automatiques, protection contre les attaques (01/12/2026)
+
+Demande du maître d'ouvrage : créer la détection et la correction automatiques des défauts et rendre la plateforme
+résistante aux attaques. Construit sur l'existant (supervision, alertes, chaîne d'audit, CI, verrou) ; rien n'est retiré.
+**Bouclier applicatif** (`backend/src/core/bouclier.ts`, premier crochet avant l'authentification) : refus des requêtes
+porteuses d'attaque (remontée de répertoire, dépôts de sources et fichiers sensibles, sondes de CMS, injections SQL /
+script / commande, octets nuls, encodage invalide, outils d'attaque déclarés) avec une réponse générique
+`REQUETE_REFUSEE` ; blocage temporaire d'une adresse après 5 refus en 10 minutes, pendant 15 minutes
+(`ACCES_BLOQUE_TEMPORAIREMENT`, par défaut — à confirmer) ; seul le trafic d'attaque compte (une adresse d'opérateur
+partagée n'est jamais bloquée pour son volume) ; adresses jamais en clair (empreinte HMAC, forme masquée) ; journal,
+alerte R28, incident ; vue `GET /v1/plateforme/bouclier` (R26, R27, R28, R22), levée motivée par R28 seul ;
+`MOSOLO_BOUCLIER=off` le coupe. Balayage de non-régression : aucune des 1 700 routes réelles n'est refusée.
+**Détection automatique des incidents** (supervision, module 55) : toute erreur serveur et toute tâche planifiée en échec
+ouvre ou complète un incident d'exploitation dans le circuit existant (alerte à l'astreinte, prise en charge,
+rétablissement, clôture motivée par une personne), S2 au-delà de 20 occurrences (à confirmer) ; aucune donnée
+personnelle ; les incidents restent internes (le dépôt est public : ils n'y sont jamais publiés).
+**Côté dépôt** : veille quotidienne qui ouvre, complète puis referme seule un ticket `incident-automatique` ; correction
+automatique proposée par Claude sur une branche quand une personne ayant le droit d'écriture pose l'étiquette
+`correction-auto` (porte complète, aucun accès à `.github/` ni `infra/`, jamais de fusion automatique, secret
+`ANTHROPIC_API_KEY` à fournir par le propriétaire) ; Dependabot hebdomadaire ; revue des dépendances à chaque demande de
+fusion ; actions épinglées par empreinte de commit ; jetons non conservés ; `SECURITY.md` (signalement privé) ;
+`.github/CODEOWNERS`. Limite affichée : aucun système n'est impénétrable ; test d'intrusion indépendant (H-07), 2FA et
+protection de branche restent nécessaires. Tests : `backend/test/bouclier.test.ts` (6).
+

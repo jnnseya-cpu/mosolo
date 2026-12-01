@@ -5,6 +5,7 @@ import { AuditLog } from './core/audit.js';
 import { ConfigurationError, isDemoMode, UserDirectory } from './core/auth.js';
 import { kinshasaDate, systemClock, type Clock } from './core/clock.js';
 import { randomSecret } from './core/crypto.js';
+import type { Bouclier } from './core/bouclier.js';
 import { IdempotencyStore } from './core/idempotency.js';
 import { AIService } from './modules/ai/service.js';
 import { DeterministicRuleProvider, type AIDataSnapshot, type AIProvider } from './modules/ai/provider.js';
@@ -295,6 +296,8 @@ export function createContext(opts: AppOptions = {}) {
      * plusieurs écritures consécutives en échec. Absent : stockage en mémoire (tests, démonstration sans base).
      */
     storageHealth: undefined as (() => { degraded: boolean; consecutiveFailures: number }) | undefined,
+    /** Pare-feu applicatif (fixé par `buildApp`) : refus des requêtes d'attaque, blocage temporaire, alertes. */
+    bouclier: undefined as Bouclier | undefined,
   };
 }
 

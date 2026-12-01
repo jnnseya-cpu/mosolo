@@ -15,6 +15,7 @@ import { kinshasaDay } from '../../core/clock.js';
 import { isoDateString, parse } from '../../core/http.js';
 import { authorize, definePolicy, GRANTS } from '../../core/policy.js';
 import { notFound, unauthorized } from '../../core/errors.js';
+import { BOUCLIER_PARAMETRES } from '../../core/bouclier.js';
 import { safeEqualHex, sha256Hex } from '../../core/crypto.js';
 import { definePlugin } from '../types.js';
 import type { MtlsConfig } from '../socle/mtls.js';
@@ -36,6 +37,9 @@ definePolicy('plateforme:admin.execute', g(['R26', 'R27']));
 definePolicy('plateforme:supervision.read', g(['R26', 'R27', 'R28', 'R22']));
 definePolicy('plateforme:supervision.manage', g(['R26', 'R27']));
 definePolicy('plateforme:supervision.incident', g(['R26', 'R27', 'R28']));
+// Bouclier applicatif (01/12/2026) : lecture par l'exploitation, la sécurité et l'audit ; levée anticipée par la sécurité seule.
+definePolicy('plateforme:bouclier.read', g(['R26', 'R27', 'R28', 'R22']));
+definePolicy('plateforme:bouclier.lever', g(['R28']));
 
 export interface PlateformeService {
   partenaires: PartnerApiService;
@@ -164,6 +168,18 @@ export const plateformePlugin = definePlugin<PlateformeService>({
       const plan = ctx.ext.planification as { probes?: { all(): { ok: boolean }[] } } | undefined;
       const probes = plan?.probes?.all();
       return S.view(user, probes && probes.length ? { total: probes.length, ok: probes.filter((p) => p.ok).length } : null);
+    });
+    app.get('/v1/plateforme/bouclier', async (req) => {
+      authorize(requireUser(req), 'plateforme:bouclier.read');
+      return { actif: ctx.bouclier?.actif ?? false, parametres: BOUCLIER_PARAMETRES, blocages: ctx.bouclier?.blocages() ?? [] };
+    });
+    app.post<{ Params: { cle: string } }>('/v1/plateforme/bouclier/:cle/levee', async (req) => {
+      const user = requireUser(req);
+      authorize(user, 'plateforme:bouclier.lever');
+      const { motif } = parse(z.object({ motif: z.string().trim().min(10).max(500) }).strict(), req.body);
+      if (!/^[0-9a-f]{16}$/.test(req.params.cle) || !ctx.bouclier?.lever(req.params.cle)) throw notFound('BLOCAGE_INCONNU', 'Aucun blocage en cours pour cette empreinte.');
+      ctx.audit.append({ actor: { kind: 'user', id: user.id, roles: user.roles }, action: 'securite.bouclier.levee', resourceType: 'adresse', resourceId: req.params.cle, details: { motif } });
+      return { leve: true };
     });
     app.post('/v1/plateforme/supervision/alertes', async (req) => { authorize(requireUser(req), 'plateforme:supervision.read'); return { evaluated: S.evaluateAlerts() }; });
     app.post('/v1/plateforme/supervision/phase', async (req) => S.setPhase(requireUser(req), parse(z.object({ phase: z.enum(Object.keys(RTO_HOURS) as [Phase, ...Phase[]]) }).strict(), req.body).phase));

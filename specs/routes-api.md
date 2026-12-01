@@ -1,6 +1,6 @@
 # Catalogue des routes de l'API KINSHASA MOSOLO
 
-Généré depuis le code source (`tools/gen_routes.py`) : **1701 routes** dans 54 modules. Chaque route applique le point de décision des politiques (RBAC + ABAC) ; les erreurs suivent la RFC 9457. Le contrat détaillé des routes du socle figure dans `specs/openapi.yaml` et `specs/contrat-api.md` ; les règles d'accès de chaque module d'extension sont déclarées dans son fichier `policy.ts`.
+Généré depuis le code source (`tools/gen_routes.py`) : **1703 routes** dans 54 modules. Chaque route applique le point de décision des politiques (RBAC + ABAC) ; les erreurs suivent la RFC 9457. Le contrat détaillé des routes du socle figure dans `specs/openapi.yaml` et `specs/contrat-api.md` ; les règles d'accès de chaque module d'extension sont déclarées dans son fichier `policy.ts`.
 
 | Module | Routes |
 |---|---|
@@ -23,7 +23,7 @@ Généré depuis le code source (`tools/gen_routes.py`) : **1701 routes** dans 5
 | extension opportunites | 32 |
 | extension parking | 74 |
 | extension pilotage | 172 |
-| extension plateforme | 23 |
+| extension plateforme | 25 |
 | extension postes | 29 |
 | extension preuves | 15 |
 | extension publicite | 52 |
@@ -1024,6 +1024,8 @@ Généré depuis le code source (`tools/gen_routes.py`) : **1701 routes** dans 5
 | GET | `/v1/partenaires/api/v1/statistiques` |
 | GET | `/v1/plateforme/administration` |
 | POST | `/v1/plateforme/astreintes` |
+| GET | `/v1/plateforme/bouclier` |
+| POST | `/v1/plateforme/bouclier/:cle/levee` |
 | POST | `/v1/plateforme/changements` |
 | POST | `/v1/plateforme/changements/:id/avis` |
 | POST | `/v1/plateforme/changements/:id/execution` |

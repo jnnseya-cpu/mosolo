@@ -214,4 +214,10 @@ données de démonstration.
   bornes (comme « exécution automatique après acte ») ; démonstration : opt-in fictif signalé (annexe I, § I.70).
 - **zod 4 (11/11/2026)** : feu vert du maître d'ouvrage (H-14) ; validation des requêtes migrée en zod 4.6.7 (vraie
   API v4), vulnérabilité D-13 corrigée, audit des dépendances à 0 ; comportement et messages inchangés (annexe I, § I.71).
+- **Détection, correction automatique et bouclier (01/12/2026)** : bouclier applicatif (refus des requêtes d'attaque,
+  blocage temporaire 15 min après 5 refus en 10 min — à confirmer, levée par R28 motivée) ; erreurs serveur et tâches en
+  échec ⇒ incident automatique dans le circuit de supervision ; veille quotidienne qui ouvre et referme un ticket ;
+  correction proposée par Claude sur étiquette `correction-auto` posée par une personne habilitée, jamais fusionnée
+  automatiquement ; Dependabot, revue des dépendances, actions épinglées ; `SECURITY.md`. Aucun système n'est
+  impénétrable : test d'intrusion indépendant, 2FA et protection de branche restent requis (annexe I, § I.72).
 

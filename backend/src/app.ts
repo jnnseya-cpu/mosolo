@@ -9,6 +9,7 @@ import { installDemoAccessGate } from './core/demo-gate.js';
 import cors from '@fastify/cors';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { createContext, type AppContext, type AppOptions } from './context.js';
+import { Bouclier } from './core/bouclier.js';
 import { assertSafeDeployment, ConfigurationError, isDemoMode, resolveDemoUser } from './core/auth.js';
 import { ApiError } from './core/errors.js';
 import { installRequestCorrelation } from './core/http.js';
@@ -130,6 +131,9 @@ export function buildApp(opts: BuildOptions = {}): FastifyInstance {
   // Démonstration hébergée : mot de passe d'accès commun si MOSOLO_DEMO_ACCESS_PASSWORD est fournie (troisième passe, D3-06).
   installDemoAccessGate(app);
   const ctx = createContext(opts);
+  // Pare-feu applicatif (01/12/2026) : avant l'authentification et toute route ; `MOSOLO_BOUCLIER=off` le coupe.
+  ctx.bouclier = new Bouclier({ clock: ctx.clock, audit: ctx.audit, alerts: ctx.alerts });
+  ctx.bouclier.installer(app);
   const plugins = opts.plugins ?? DEFAULT_PLUGINS;
   const seeded = shouldSeed(opts);
   // Connu des modules dès leur création : hors démonstration, aucun élément fictif de configuration n'est défini.
