@@ -1,0 +1,7 @@
+# Fichiers sensibles : toute modification exige la revue du propriétaire (si la protection de branche l'impose).
+/.github/            @jnnseya-cpu
+/infra/              @jnnseya-cpu
+/backend/src/core/   @jnnseya-cpu
+/verrou/             @jnnseya-cpu
+/SECURITY.md         @jnnseya-cpu
+/CLAUDE.md           @jnnseya-cpu

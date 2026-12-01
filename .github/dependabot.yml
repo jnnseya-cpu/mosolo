@@ -1,0 +1,21 @@
+# KINSHASA MOSOLO — mises à jour automatiques des dépendances (01/12/2026).
+# Dependabot ouvre des demandes de fusion ; la CI (verrou de non-régression compris) les contrôle ; une personne fusionne.
+# Rien n'est fusionné automatiquement.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule: { interval: weekly, day: monday, time: "04:00", timezone: Africa/Kinshasa }
+    open-pull-requests-limit: 10
+    labels: [dependances, securite]
+    groups:
+      correctifs-mineurs:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly, day: monday, time: "04:30", timezone: Africa/Kinshasa }
+    labels: [dependances, securite]
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly, day: monday, time: "05:00", timezone: Africa/Kinshasa }
+    labels: [dependances, securite]
