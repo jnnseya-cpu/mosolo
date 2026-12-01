@@ -32,6 +32,8 @@ const MAX_DRAFT_BYTES = 256 * 1024;
 /** Aplatit un objet en chemins pointés (« adresse.quartier »). Les tableaux sont comparés en bloc. */
 export function flatten(obj: Record<string, unknown>, prefix = '', out: Record<string, unknown> = {}): Record<string, unknown> {
   for (const [k, v] of Object.entries(obj)) {
+    // Clés de prototype refusées : un brouillon ne peut jamais modifier le prototype d'un objet (CodeQL, 01/12/2026).
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
     const path = prefix ? `${prefix}.${k}` : k;
     if (v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length > 0) flatten(v as Record<string, unknown>, path, out);
     else out[path] = v;

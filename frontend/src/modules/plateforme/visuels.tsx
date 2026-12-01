@@ -99,7 +99,7 @@ export function Parts({ title, slices, centerLabel, subtitle, note, example, cla
 export function nombreDe(v: string | number | null | undefined): number | null {
   if (v === null || v === undefined || v === '') return null;
   if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-  const n = Number(String(v).replace(/[\s\u202f\u00a0]/g, '').replace(',', '.').replace('%', '').replace('\u2212', '-'));
+  const n = Number(String(v).replace(/[\s\u202f\u00a0]/g, '').replace(/,/g, '.').replace(/%/g, '').replace(/\u2212/g, '-'));
   return Number.isFinite(n) ? n : null;
 }
 

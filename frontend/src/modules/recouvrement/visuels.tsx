@@ -45,7 +45,7 @@ interface Indicators {
   regularisationRate: string | null;
 }
 const RISQUES = { FAIBLE: { label: 'Faible', tone: RISK_TONE.FAIBLE! }, MOYEN: { label: 'Moyen', tone: RISK_TONE.MOYEN! }, ELEVE: { label: 'Élevé', tone: RISK_TONE.ELEVE! } };
-const pct = (s: string | null | undefined) => (s === null || s === undefined ? null : Number(s.replace('%', '').replace(',', '.').trim()));
+const pct = (s: string | null | undefined) => (s === null || s === undefined ? null : Number(s.replace(/%/g, '').replace(/,/g, '.').trim()));
 
 export function RecouvrementVisuel({ items, balance, indicators, plans }: { items: readonly Arrear[]; balance: Balance; indicators: Indicators; plans: readonly Plan[] }) {
   const bands = balanceAgeeParDevise(balance);

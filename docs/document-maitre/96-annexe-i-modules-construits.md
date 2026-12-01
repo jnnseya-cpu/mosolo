@@ -2294,3 +2294,16 @@ fusion ; actions épinglées par empreinte de commit ; jetons non conservés ; `
 `.github/CODEOWNERS`. Limite affichée : aucun système n'est impénétrable ; test d'intrusion indépendant (H-07), 2FA et
 protection de branche restent nécessaires. Tests : `backend/test/bouclier.test.ts` (6).
 
+**Complément du 01/12/2026 — premiers résultats de la détection automatique.** (1) L'audit des dépendances a détecté
+deux vulnérabilités élevées publiées entre-temps dans react-router (GHSA-2rq8-3rm6-2w8f, GHSA-qhgm-jj2j-75wj) : passage
+compatible de 7.18.4 à 7.18.7 (fichier de verrouillage seulement), audit revenu à 0. (2) Analyse CodeQL (70 signalements)
+triée : corrigés — clés de prototype ignorées dans l'aplatissement des brouillons, extraction du texte des PDF téléversés
+sans retour arrière exponentiel, remplacements globaux dans deux analyseurs de nombres de l'interface, mot de passe
+d'accès à la démonstration comparé par scrypt salé ; examinés et sans risque réel (motif consigné) — « limitation de
+débit absente » (51 : la limitation globale 600 / 60 / 10 par minute s'applique à toutes les routes par un crochet que
+l'analyseur ne reconnaît pas), contournement de contrôle sur la liste des obligations (chaque ligne est refiltrée par la
+politique d'accès), empreinte SHA-256 des secrets de partenaires (secrets aléatoires générés par le serveur), motif de
+détection du bouclier (détection seule, jamais un filtre de sortie), clés et fichiers de tests et scripts de capture
+(jamais en production). (3) La revue des dépendances exige l'activation du « graphe des dépendances » dans les réglages du
+dépôt (propriétaire). Tests : `backend/test/durcissement-codeql.test.ts` (2).
+

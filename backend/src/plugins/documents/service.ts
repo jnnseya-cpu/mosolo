@@ -97,7 +97,8 @@ export function extractNativeText(contentType: string, buf: Buffer): string {
   if (contentType === 'application/pdf') {
     const raw = buf.toString('latin1');
     const parts = [...raw.matchAll(/\(((?:\\.|[^\\)])*)\)\s*Tj/g)].map((m) => m[1]!.replace(/\\([()\\])/g, '$1'));
-    for (const arr of raw.matchAll(/\[((?:\([^)]*\)\s*-?\d*\s*)+)\]\s*TJ/g)) parts.push([...arr[1]!.matchAll(/\(([^)]*)\)/g)].map((m) => m[1]).join(''));
+    // Tableaux TJ : expression linéaire (aucun quantificateur imbriqué — un PDF hostile ne peut pas bloquer le serveur).
+    for (const arr of raw.matchAll(/\[([^\]]*)\]\s*TJ/g)) parts.push([...arr[1]!.matchAll(/\(([^)]*)\)/g)].map((m) => m[1]).join(''));
     return parts.join(' ');
   }
   return '';

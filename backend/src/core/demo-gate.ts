@@ -13,7 +13,7 @@
  *  - après un accès réussi, un témoin (cookie) HttpOnly SameSite=Strict est posé : les requêtes de l'application qui
  *    portent leur propre en-tête `Authorization: Bearer` (connexion par code) restent admises sans nouvelle saisie.
  */
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { ConfigurationError, isDemoMode } from './auth.js';
 
@@ -22,6 +22,9 @@ export const DEMO_ACCESS_COOKIE = 'mosolo_demo_acces';
 const MIN_LENGTH = 12;
 
 const digest = (s: string) => createHash('sha256').update(s, 'utf8').digest();
+/** Mot de passe : dérivation scrypt salée (coût volontaire contre la force brute, 01/12/2026). */
+const SEL = randomBytes(16);
+const derive = (s: string) => scryptSync(s, SEL, 32, { N: 16384, r: 8, p: 1 });
 
 /** Mot de passe d'accès configuré (null : garde inactif). Refus explicite d'un mot de passe trop court. */
 export function demoAccessPassword(env: NodeJS.ProcessEnv = process.env): string | null {
@@ -46,7 +49,7 @@ function exempt(method: string, url: string): boolean {
 export function installDemoAccessGate(app: FastifyInstance, env: NodeJS.ProcessEnv = process.env): boolean {
   const password = demoAccessPassword(env);
   if (!password) return false;
-  const expected = digest(password);
+  const expected = derive(password);
   const cookieValue = createHmac('sha256', password).update('mosolo-demo-acces/1').digest('hex');
   const expectedCookie = digest(cookieValue);
   app.addHook('onRequest', async (req, reply) => {
@@ -59,7 +62,7 @@ export function installDemoAccessGate(app: FastifyInstance, env: NodeJS.ProcessE
     if (m) {
       const decoded = Buffer.from(m[1]!, 'base64').toString('utf8');
       const given = decoded.includes(':') ? decoded.slice(decoded.indexOf(':') + 1) : decoded;
-      if (timingSafeEqual(digest(given), expected)) {
+      if (given.length <= 256 && timingSafeEqual(derive(given), expected)) {
         // L'en-tête Basic n'est pas un jeton de session : retiré avant l'authentification des routes.
         delete req.headers.authorization;
         const secure = req.protocol === 'https' ? '; Secure' : '';
