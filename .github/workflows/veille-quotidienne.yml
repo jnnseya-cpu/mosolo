@@ -1,0 +1,90 @@
+# KINSHASA MOSOLO — veille quotidienne automatique (01/12/2026).
+# Chaque nuit : installation reproductible, verrou de non-régression, types, lint, tests, construction, audit des
+# dépendances. En cas d'échec, un ticket (issue) « incident-automatique » est OUVERT ou COMPLÉTÉ automatiquement, sans
+# doublon ; il est refermé automatiquement au premier passage vert. Aucun secret n'est utilisé ; le jeton GitHub n'a que
+# le droit d'écrire des tickets.
+name: Veille quotidienne (détection automatique)
+
+on:
+  schedule:
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veille-quotidienne
+  cancel-in-progress: false
+
+jobs:
+  controles:
+    name: Contrôles complets
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MOSOLO_DEMO_MODE: 'true'
+      CI: 'true'
+    outputs:
+      etape: ${{ steps.bilan.outputs.etape }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - id: installation
+        run: npm ci --no-audit --no-fund
+      - id: verrou
+        run: python3 tools/verrou.py
+      - id: types
+        run: npm run typecheck
+      - id: lint
+        run: npm run lint
+      - id: tests
+        run: npm test
+      - id: construction
+        run: npm run build -w frontend
+      - id: audit
+        run: npm audit --omit=dev --audit-level=high
+      - id: bilan
+        if: failure()
+        run: |
+          echo "etape=${{ steps.installation.outcome != 'success' && 'installation' || steps.verrou.outcome != 'success' && 'verrou de non-régression' || steps.types.outcome != 'success' && 'contrôle de types' || steps.lint.outcome != 'success' && 'lint' || steps.tests.outcome != 'success' && 'tests' || steps.construction.outcome != 'success' && 'construction' || 'audit des dépendances' }}" >> "$GITHUB_OUTPUT"
+
+  ticket:
+    name: Ticket automatique
+    needs: controles
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Ouvrir, compléter ou refermer le ticket
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RESULTAT: ${{ needs.controles.result }}
+          ETAPE: ${{ needs.controles.outputs.etape }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITRE="Veille quotidienne en échec"
+          gh api "repos/$REPO/labels/incident-automatique" >/dev/null 2>&1 || gh api "repos/$REPO/labels" -f name=incident-automatique -f color=B60205 -f description="Ouvert par la veille quotidienne" >/dev/null
+          NUM=$(gh api "repos/$REPO/issues?state=open&labels=incident-automatique&per_page=50" --jq "map(select(.title == \"$TITRE\")) | .[0].number // empty")
+          if [ "$RESULTAT" = "success" ]; then
+            if [ -n "$NUM" ]; then
+              gh api "repos/$REPO/issues/$NUM/comments" -f body="Contrôles de nouveau verts : $RUN_URL — ticket refermé automatiquement." >/dev/null
+              gh api -X PATCH "repos/$REPO/issues/$NUM" -f state=closed -f state_reason=completed >/dev/null
+            fi
+            exit 0
+          fi
+          CORPS="Étape en échec : **${ETAPE:-inconnue}** — journal : $RUN_URL. Pour une proposition de correction automatique, une personne habilitée ajoute l’étiquette \`correction-auto\` (voir SECURITY.md) ; la correction proposée passe par la CI et une revue humaine."
+          if [ -n "$NUM" ]; then
+            gh api "repos/$REPO/issues/$NUM/comments" -f body="Toujours en échec. $CORPS" >/dev/null
+          else
+            gh api "repos/$REPO/issues" -f title="$TITRE" -f body="$CORPS" -f "labels[]=incident-automatique" >/dev/null
+          fi
