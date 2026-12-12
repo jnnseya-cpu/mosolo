@@ -5,7 +5,7 @@ import type { AppContext } from '../../context.js';
 import { requireUser } from '../../core/auth.js';
 import { IdempotencyStore } from '../../core/idempotency.js';
 import { parse, isRealCalendarDate } from '../../core/http.js';
-import { authorize } from '../../core/policy.js';
+import { authorize, voitTousLesGains } from '../../core/policy.js';
 import {
   PARTNER_KINDS, RESERVATION_PURPOSES, VIOLATION_NATURES, ZONE_KINDS, type ParkingService,
 } from './service.js';
@@ -160,7 +160,14 @@ export function registerParkingRoutes(app: FastifyInstance, ctx: AppContext, svc
   app.get('/v1/parking/agents/earnings', async (req) => {
     const user = requireUser(req);
     authorize(user, 'parking:indicators', { entity: 'DGTK' });
-    return { items: svc.field.earningsByAgent().map((e) => ({ ...e, agentName: ctx.users.get(e.agentId)?.name ?? e.agentId })), ratePct: AGENT_COMMISSION_PCT };
+    // Gains d'autrui (décision du 29/09/2026) : vue complète pour R01, R02, R03, R05 et R38 (ou autorisation de la
+    // direction) ; la régie (R06, R07) voit ses propres agents ; tout autre profil, sa seule ligne — côté serveur.
+    const full = voitTousLesGains(user, 'AGENTS');
+    const regie = !full && user.roles.some((r) => r === 'R06' || r === 'R07');
+    const items = svc.field.earningsByAgent()
+      .filter((e) => full || (regie ? ctx.users.get(e.agentId)?.entity === user.entity : e.agentId === user.id))
+      .map((e) => ({ ...e, agentName: ctx.users.get(e.agentId)?.name ?? e.agentId }));
+    return { items, ratePct: AGENT_COMMISSION_PCT, perimetre: full ? 'COMPLET' : regie ? 'ENTITE' : 'PERSONNEL' };
   });
   app.get<{ Querystring: { status?: string } }>('/v1/parking/violations', async (req) => ({ items: svc.listViolations(requireUser(req), req.query.status) }));
   app.get('/v1/parking/violations/mine', async (req) => ({ items: svc.myViolations(requireUser(req)) }));

@@ -15,6 +15,7 @@ import {
   browserSupportsWebAuthn, startAuthentication, startRegistration,
   type PublicKeyCredentialCreationOptionsJSON, type PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/browser';
+import { purgerDonneesEcran } from '../../lib/traductionAuto';
 import './socle.css';
 
 /** File d'enrôlement assisté (noms, téléphones de tiers) : effacée à la déconnexion. */
@@ -248,6 +249,8 @@ export default function Login() {
       await api('/v1/auth/logout', { method: 'POST', headers: bearer(session) });
     } catch { /* session déjà close côté serveur */ }
     writeStoredSession(null);
+    // Données d'écran conservées sur l'appareil (preuves hors ligne, textes traduits) : purgées à la déconnexion.
+    purgerDonneesEcran();
     // Toutes les files hors ligne de l’utilisateur (terrain, enrôlement, titres) et leur clé de chiffrement (§ 15.4).
     purgeUserQueues(session.user.id);
     purgeUserQueues(session.user.id, [ENROL_QUEUE]);
@@ -260,7 +263,7 @@ export default function Login() {
     if (!session) return;
     try {
       await api(`/v1/auth/sessions/${encodeURIComponent(id)}/revoke`, { method: 'POST', headers: bearer(session), body: { reason: 'Révocation par l’utilisateur' } });
-      if (id === session.session.id) { writeStoredSession(null); setSession(null); } else void refreshSessions(session);
+      if (id === session.session.id) { writeStoredSession(null); purgerDonneesEcran(); setSession(null); } else void refreshSessions(session);
     } catch (err) {
       setError(describeError(err).message);
     }

@@ -91,6 +91,9 @@ ${r.found ? `<p><b>${esc(r.title)}</b></p><dl>${facts}${dates}${r.situation ? `<
 ${codeForm('')}`);
 }
 
+/** Longueur maximale d'un code accepté par la version imprimable (au-delà : refus clair, jamais une erreur 500). */
+export const MAX_CODE_IMPRESSION = 120;
+
 /** Version imprimable légère : grand code, QR (SVG en ligne), dates en gros caractères. */
 export async function printable(r: ProofResult, verifyBase: string): Promise<string> {
   const url = `${verifyBase}/l/v?c=${encodeURIComponent(r.code)}`;

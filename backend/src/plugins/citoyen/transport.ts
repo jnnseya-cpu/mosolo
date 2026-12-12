@@ -19,8 +19,8 @@ import type { AppContext } from '../../context.js';
 import type { User } from '../../core/auth.js';
 import { actorOf } from '../../core/audit.js';
 import { kinshasaDate } from '../../core/clock.js';
-import { hmacSha256Hex, checkChar } from '../../core/crypto.js';
-import { badRequest, conflict, forbidden, notFound, unprocessable } from '../../core/errors.js';
+import { hmacSha256Hex, checkChar, safeEqualHex } from '../../core/crypto.js';
+import { ApiError, badRequest, conflict, forbidden, notFound, unprocessable } from '../../core/errors.js';
 import { assertDistinctPerson, authorize, definePolicy, evaluate, GRANTS } from '../../core/policy.js';
 import { IdGenerator, InMemoryAppendOnlyRepository, InMemoryRepository } from '../../core/repository.js';
 import { validityView } from '../../core/validity.js';
@@ -212,12 +212,20 @@ export class TransportService {
     return hmacSha256Hex(this.cle, `${numero}|${plaque}|${until}`).slice(0, 24);
   }
 
-  /** Vérification publique minimale d'une carte conducteur (ni nom, ni permis). */
-  verifierCarte(numero: string, signature?: string) {
+  /**
+   * Vérification publique minimale d'une carte conducteur (ni nom, ni permis). La carte n'est dite authentique QUE sur
+   * présentation de sa signature (QR) valide, comparée à temps constant ; sans signature ou avec une signature fausse,
+   * seule la mention « non authentique » est renvoyée — ni plaque masquée, ni catégorie, ni statut (aucun oracle,
+   * qu'un numéro existe ou non). `clientKey` (facultatif) : garde anti-énumération des vérifications publiques.
+   */
+  verifierCarte(numero: string, signature?: string, clientKey?: string) {
+    if (clientKey) admettreVerification(this.ctx, clientKey);
     const c = this.cartes.get(numero.trim().toUpperCase());
-    if (!c) return { numero, authentique: false, message: 'Aucune carte ne correspond à ce numéro.' };
+    if (!c || !signature || !safeEqualHex(signature, c.signature)) {
+      return { numero: numero.slice(0, 40), authentique: false as const, message: 'Signature absente ou invalide : carte non confirmée. Scannez le QR de la carte.' };
+    }
     const a = this.autorisations.get(c.autorisationId);
-    const authentique = signature ? signature === c.signature : true;
+    const authentique = true;
     const validite = validityView(null, c.validUntil, this.now());
     const valide = c.statut === 'ACTIVE' && a?.statut === 'ACTIVE' && validite.band !== 'EXPIRE';
     this.ctx.audit.append({ actor: { kind: 'public', id: 'verification-publique' }, action: 'transport.driver_card.checked', resourceType: 'driver_card', resourceId: c.numero });
@@ -239,7 +247,7 @@ export class TransportService {
       const [pfx, numero, sig] = input.qr.trim().split('|');
       if (pfx !== 'MOSOLO-CCD' || !numero) throw badRequest('QR_ILLISIBLE', 'QR de carte conducteur illisible.');
       carte = this.cartes.get(numero);
-      if (!carte || carte.signature !== sig) throw forbidden('QR_NON_AUTHENTIQUE', 'QR non authentique.');
+      if (!carte || !sig || !safeEqualHex(sig, carte.signature)) throw forbidden('QR_NON_AUTHENTIQUE', 'QR non authentique.');
       plaque = carte.plaque;
     }
     if (plaque.length < 4) throw badRequest('INVALID_PLATE', 'Plaque ou QR requis.');
@@ -360,5 +368,16 @@ export class TransportService {
       tauxConformiteControles: ctl.length ? { valeur: pct(conformes.length, ctl.length), numerateur: conformes.length, denominateur: ctl.length } : { valeur: null, raison: 'Aucun contrôle d’autorisation enregistré.' },
       renouvellementsATemps: renouvelees.length ? { valeur: pct(aTemps.length, renouvelees.length), numerateur: aTemps.length, denominateur: renouvelees.length } : { valeur: null, raison: 'Aucun renouvellement enregistré.' },
     };
+  }
+}
+
+/**
+ * Garde anti-énumération partagée avec la vérification publique des quittances et des preuves (volume et échecs par
+ * client) : refus 429 au-delà de la limite.
+ */
+export function admettreVerification(ctx: AppContext, clientKey: string): void {
+  const gate = ctx.receipts.admit(clientKey);
+  if (!gate.allowed) {
+    throw new ApiError(429, 'VERIFICATION_RATE_LIMITED', 'Trop de vérifications depuis ce poste : réessayez plus tard (protection contre l’énumération).', { retryAfter: gate.retryAfter });
   }
 }

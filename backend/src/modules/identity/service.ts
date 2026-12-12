@@ -161,6 +161,22 @@ export class TaxpayerService {
     return taxpayer;
   }
 
+  /**
+   * Libère le numéro d'une inscription NON VÉRIFIÉE (sécurité, 12/12/2026) : un numéro n'est réservé durablement qu'une
+   * fois vérifié ; une inscription publique restée sans vérification ne bloque pas le vrai titulaire du numéro. Le compte
+   * libéré est conservé (aucune suppression) ; seul son numéro non vérifié lui est retiré, avec trace au journal.
+   */
+  releaseUnverifiedPhone(id: string, reason: string): Taxpayer {
+    const t = this.get(id);
+    if (t.phoneVerifiedAt) throw conflict('PHONE_VERIFIED', 'Numéro vérifié : il reste réservé à ce compte.');
+    const updated = this.taxpayers.update({ ...t, phone: '' });
+    this.audit.append({
+      actor: { kind: 'public', id: 'inscription' }, action: 'account.unverified_phone.released', resourceType: 'taxpayer', resourceId: id,
+      details: { previousMasked: t.phone ? maskPhone(t.phone) : null, reason },
+    });
+    return updated;
+  }
+
   /** Téléphone vérifié par code à usage unique. */
   markPhoneVerified(id: string): Taxpayer {
     const t = this.get(id);

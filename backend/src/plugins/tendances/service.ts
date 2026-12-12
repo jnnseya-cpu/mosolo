@@ -40,6 +40,11 @@ export interface AdaptateurPages {
   restaurer(assetId: string, revisionAppliquee: number, precedent: Record<string, string>, cle: string): { revision: number };
 }
 
+/** Évènements publics (visites, clics) comptés par adresse, page et jour — par défaut, à confirmer par le maître d'ouvrage. */
+export const PLAFOND_EVENEMENTS_CLIENT_JOUR = 20;
+/** Nombre maximal de couples (adresse, page) suivis par jour (mémoire bornée). */
+const MAX_CLIENTS_EVENEMENTS = 50_000;
+
 export class TendancesService {
   readonly installations = new InMemoryRepository<Installation>();
   readonly profils = new InMemoryRepository<Profil>();
@@ -729,12 +734,32 @@ export class TendancesService {
     return { slug: p.slug, surface: p.surface, revision: r.revision, ...r.champs };
   }
 
-  /** Mesure propre : agrégats par page, révision, jour et évènement — aucun identifiant de visiteur, aucun traceur externe. */
-  evenementPublic(slug: string, evenement: 'VISITE' | 'CTA', revision?: number) {
+  /**
+   * Compteur d'évènements publics par adresse, page et jour (anti-gonflement des mesures) : remis à zéro chaque jour,
+   * mémoire bornée. Au-delà du plafond, l'évènement est ignoré silencieusement.
+   */
+  private evenementsParClient = { jour: '', compte: new Map<string, number>() };
+
+  /**
+   * Mesure propre : agrégats par page, révision, jour et évènement — aucun identifiant de visiteur, aucun traceur externe.
+   * Seule la révision ACTIVE est comptée (un évènement annoncé pour une autre révision est ignoré) ; plafond par adresse,
+   * page et jour (`clientKey`, facultatif) — PLAFOND_EVENEMENTS_CLIENT_JOUR, par défaut, à confirmer.
+   */
+  evenementPublic(slug: string, evenement: 'VISITE' | 'CTA', revision?: number, clientKey?: string) {
     const p = this.pages.findOne((x) => x.slug === slug && x.statut === 'APPROUVEE' && x.revisionActive !== null);
     if (!p) throw notFound('PAGE_INCONNUE', 'Page introuvable.');
-    const rev = revision && this.revisionsPages.get(`${p.id}#${revision}`) ? revision : p.revisionActive!;
+    if (revision !== undefined && revision !== p.revisionActive) return { enregistre: false };
+    const rev = p.revisionActive!;
     const jour = kinshasaDay(this.now());
+    if (clientKey) {
+      if (this.evenementsParClient.jour !== jour) this.evenementsParClient = { jour, compte: new Map() };
+      const m = this.evenementsParClient.compte;
+      const k = `${clientKey}|${p.id}`;
+      const n = m.get(k) ?? 0;
+      if (n >= PLAFOND_EVENEMENTS_CLIENT_JOUR) return { enregistre: false };
+      m.set(k, n + 1);
+      if (m.size > MAX_CLIENTS_EVENEMENTS) { const premiere = m.keys().next().value; if (premiere !== undefined) m.delete(premiere); }
+    }
     const id = `${p.installationId}|${p.id}|${rev}|${jour}|${evenement}`;
     const m = this.mesures.get(id);
     if (m) this.mesures.update({ ...m, nombre: m.nombre + 1 });
@@ -867,15 +892,19 @@ export class TendancesService {
     const src = (famille: string) => this.sources.findOne((s) => s.installationId === inst && s.famille === famille && s.acces === 'PREMIERE_PARTIE' && s.active && !s.indisponible);
     const aujourdHui = kinshasaDay(this.now());
     const lignes: ObservationEntree[] = [];
-    const parJour = (famille: string, items: { jour: string; texte: string }[]) => {
+    // Comptage AGRÉGÉ (poids facultatif : un agrégat de mesures compte pour son nombre), sans jamais déplier un
+    // compteur en autant d'éléments qu'il compte (un compteur gonflé ferait exploser la mémoire).
+    const parJour = (famille: string, items: { jour: string; texte: string; poids?: number }[]) => {
       const s = src(famille);
       if (!s || !items.length) return;
       const textes = [...new Set(items.map((i) => i.texte))];
       const premier = items.map((i) => i.jour).sort()[0]!;
+      const sommes = new Map<string, number>();
+      for (const i of items) sommes.set(`${i.jour}|${i.texte}`, (sommes.get(`${i.jour}|${i.texte}`) ?? 0) + (i.poids ?? 1));
       for (let t = Date.parse(`${premier}T00:00:00Z`); t < Date.parse(`${aujourdHui}T00:00:00Z`); t += DAY_MS) {
         const jour = new Date(t).toISOString().slice(0, 10);
         for (const texte of textes) {
-          const valeur = items.filter((i) => i.jour === jour && i.texte === texte).length;
+          const valeur = sommes.get(`${jour}|${texte}`) ?? 0;
           lignes.push({ sourceId: s.id, recordId: `${canonique(texte)}|${jour}`, observeLe: `${jour}T23:59:59Z`, debut: `${jour}T00:00:00.000Z`, fin: new Date(t + DAY_MS).toISOString(), texte, valeur });
         }
       }
@@ -885,7 +914,7 @@ export class TendancesService {
     const doleances = (this.ctx.ext.agentsRecettes as { doleances?: InMemoryRepository<{ id: string; at: string; categorie: string }> } | undefined)?.doleances;
     parJour('DOLEANCES', (doleances?.all() ?? []).map((d) => ({ jour: kinshasaDay(d.at), texte: `doleance ${d.categorie}` })));
     const pages = new Map(this.pages.find((p) => p.installationId === inst).map((p) => [p.id, p]));
-    const visites = this.mesures.find((m) => m.installationId === inst && m.evenement === 'VISITE').flatMap((m) => Array.from({ length: m.nombre }, () => ({ jour: m.jour, texte: pages.get(m.assetId)?.sujet ?? m.assetId })));
+    const visites = this.mesures.find((m) => m.installationId === inst && m.evenement === 'VISITE').map((m) => ({ jour: m.jour, texte: pages.get(m.assetId)?.sujet ?? m.assetId, poids: m.nombre }));
     parJour('PAGES', visites);
     const nouvelles = lignes.filter((l) => !this.observations.get(sha256Hex(`${inst}|${l.sourceId}|${l.recordId}|1`).slice(0, 32)));
     const r = nouvelles.length ? this.deposer(this.systeme(), inst, nouvelles) : { acceptees: 0, doublons: 0, rejetees: 0 };

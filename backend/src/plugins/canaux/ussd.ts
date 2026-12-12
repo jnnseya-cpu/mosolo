@@ -73,8 +73,16 @@ const CONTEST_REASONS: { key: string; type: 'MONTANT_ERRONE' | 'BIEN_NON_DETENU'
   { key: '4', type: 'ACTIVITE_FERMEE', label: 'Activité fermée' },
   { key: '5', type: 'AUTRE', label: 'Autre motif' },
 ];
-/** Inscription gratuite : proposée aux seuls numéros inconnus (module 2). */
+/**
+ * Inscription gratuite (module 2) : proposée à TOUS les numéros, connus ou non — le premier menu est identique pour
+ * tous (aucun oracle d'existence d'un compte) ; un numéro déjà inscrit ne crée jamais de doublon.
+ */
 const ENROL_OPTION: Opt = { key: '10', label: 'S’inscrire', voice: 'créer votre compte MOSOLO gratuitement' };
+/** Invite d'authentification commune à tous les numéros (code secret ou carte / objet). */
+const AUTH_PROMPT = {
+  title: 'Votre code secret (4 chiffres) ou n° de carte MOSOLO (12 chiffres) ou d’objet',
+  inputHint: 'Saisissez votre code secret à quatre chiffres, ou les douze chiffres de votre carte MOSOLO, ou le numéro de votre objet.',
+};
 const BACK: Opt[] = [{ key: '9', label: 'Menu', voice: 'revenir au menu' }, { key: '0', label: 'Quitter', voice: 'quitter' }];
 
 export class ChannelEngine {
@@ -89,6 +97,11 @@ export class ChannelEngine {
    * (module 2 — démarrer un parcours selon le canal ; le numéro est attesté par le réseau de l'opérateur).
    */
   private readonly appelants = new Map<string, string>();
+  /**
+   * Sessions dont le numéro appelant est ATTESTÉ par la passerelle de l'opérateur (signature HMAC valide). Seules ces
+   * sessions peuvent marquer un téléphone « vérifié » ; un numéro fourni par un client (simulateur) ne l'est jamais.
+   */
+  private readonly attestees = new Set<string>();
   enrolmentsCreated = 0;
   private readonly noms = new Map<string, string>();
 
@@ -101,7 +114,7 @@ export class ChannelEngine {
 
   // ---------- Cycle de session ----------
 
-  start(channel: SessionChannel, msisdnRaw: string, lang?: string): ScreenOut {
+  start(channel: SessionChannel, msisdnRaw: string, lang?: string, attested = false): ScreenOut {
     const msisdn = msisdnRaw.replace(/[\s-]/g, '');
     const now = this.ctx.clock.now().toISOString();
     // Compte unique : un même numéro sert toujours le même compte (compte fusionné ⇒ compte conservé).
@@ -117,8 +130,10 @@ export class ChannelEngine {
       actor: { kind: 'public', id: `canal-${channel.toLowerCase()}` }, action: 'canaux.session.started', resourceType: 'channel_session', resourceId: session.id,
       details: { channel, msisdnMasked: session.msisdnMasked, knownSubscriber: !!tp },
     });
-    if (!tp && msisdn) this.appelants.set(session.id, msisdn);
-    return this.emit(session, null, this.mainMenu(true, !tp));
+    // Numéro gardé en mémoire vive pour l'inscription, connu ou non (le menu ne trahit pas l'existence d'un compte).
+    if (msisdn) this.appelants.set(session.id, msisdn);
+    if (attested) this.attestees.add(session.id);
+    return this.emit(session, null, this.mainMenu(true));
   }
 
   input(channel: SessionChannel, sessionId: string, rawInput: string): ScreenOut {
@@ -131,7 +146,8 @@ export class ChannelEngine {
       throw conflict('SESSION_EXPIRED', 'Session expirée après inactivité : recomposez le code.');
     }
     const input = rawInput.trim().slice(0, 40);
-    const masked = s.node === 'PIN' ? '••••' : s.node === 'ENROL_NAME' ? '[nom saisi]' : input;
+    // Code secret masqué au journal, y compris lorsqu'il est saisi à l'invite commune « code ou carte » (ID_CARD).
+    const masked = s.node === 'PIN' || (s.node === 'ID_CARD' && /^\d{4}$/.test(input)) ? '••••' : s.node === 'ENROL_NAME' ? '[nom saisi]' : input;
     let screen: Screen;
     try {
       screen = this.route(s, input);
@@ -157,6 +173,7 @@ export class ChannelEngine {
     });
     if (screen.end) {
       this.appelants.delete(s.id);
+      this.attestees.delete(s.id);
       this.ctx.audit.append({ actor: { kind: 'public', id: `canal-${s.channel.toLowerCase()}` }, action: 'canaux.session.ended', resourceType: 'channel_session', resourceId: s.id, details: { steps: updated.steps, lastNode: screen.node } });
     }
     return {
@@ -172,7 +189,8 @@ export class ChannelEngine {
 
   // ---------- Écrans ----------
 
-  private mainMenu(welcome = false, inscription = false): Screen {
+  /** Menu principal : identique pour tous les numéros (inscription toujours proposée — aucun oracle d'existence). */
+  private mainMenu(welcome = false, inscription = true): Screen {
     return {
       // Écran de 182 caractères : titre court lorsque l'inscription s'ajoute au menu.
       node: 'MAIN', title: inscription ? 'MOSOLO' : welcome ? 'MOSOLO - service gratuit' : 'MOSOLO - menu',
@@ -187,7 +205,7 @@ export class ChannelEngine {
 
   private route(s: ChannelSession, input: string): Screen {
     if (input === '0' && !['PIN', 'ID_CARD', 'VERIFY_INPUT', 'ENROL_NAME'].includes(s.node)) return this.goodbye();
-    if (input === '9' && !['PIN', 'ID_CARD', 'VERIFY_INPUT', 'ENROL_NAME'].includes(s.node)) return this.mainMenu(false, this.appelants.has(s.id));
+    if (input === '9' && !['PIN', 'ID_CARD', 'VERIFY_INPUT', 'ENROL_NAME'].includes(s.node)) return this.mainMenu();
     switch (s.node) {
       case 'MAIN':
       case 'ERROR':
@@ -255,10 +273,10 @@ export class ChannelEngine {
       case '8':
         return this.requireAuth(s, 'CONTEST');
       case ENROL_OPTION.key:
-        if (!this.appelants.has(s.id)) return { node: 'MAIN', title: 'Ce numéro a déjà un compte MOSOLO.', options: BACK };
+        // Même parcours pour un numéro connu ou inconnu : l'état du compte n'est jamais révélé à ce stade.
         return { node: 'ENROL_NAME', title: 'Inscription gratuite. Saisissez votre nom complet', inputHint: 'Saisissez votre nom complet sur le clavier, puis validez.' };
       default:
-        return this.invalid(this.mainMenu(false, this.appelants.has(s.id)));
+        return this.invalid(this.mainMenu());
     }
   }
 
@@ -279,20 +297,35 @@ export class ChannelEngine {
   private onEnrolConfirm(s: ChannelSession, input: string): Screen {
     const msisdn = this.appelants.get(s.id);
     const name = this.noms.get(s.id);
-    if (input === '2' || !msisdn || !name) { this.noms.delete(s.id); return this.mainMenu(false, !!msisdn); }
+    if (input === '2' || !msisdn || !name) { this.noms.delete(s.id); return this.mainMenu(); }
     if (input !== '1') return this.invalid({ node: 'ENROL_CONFIRM', title: 'Tapez 1 pour créer, 2 pour annuler', options: [{ key: '1', label: 'Oui' }, { key: '2', label: 'Non' }] });
-    const tp = this.ctx.taxpayers.register({ phone: msisdn, fullName: name, language: s.lang, situation: 'other', kind: 'PERSONNE_PHYSIQUE' });
-    // Numéro attesté par le réseau de l'opérateur (session ouverte depuis ce numéro) : téléphone vérifié (N0).
-    this.ctx.taxpayers.markPhoneVerified(tp.id);
-    this.appelants.delete(s.id);
     this.noms.delete(s.id);
+    if (this.ctx.taxpayers.findByPhone(msisdn)) {
+      // Numéro déjà inscrit : aucun doublon, aucune donnée du compte affichée ; réponse neutre.
+      this.appelants.delete(s.id);
+      this.ctx.audit.append({
+        actor: { kind: 'public', id: `canal-${s.channel.toLowerCase()}` }, action: 'canaux.session.enrolment_duplicate', resourceType: 'channel_session', resourceId: s.id,
+        details: { channel: s.channel, msisdnMasked: s.msisdnMasked },
+      });
+      return {
+        node: 'ENROL_DONE', end: true, title: 'Demande enregistrée. Si ce numéro a déjà un compte, il est conservé, sans doublon.',
+        lines: ['Code secret et carte : guichet MOSOLO, gratuit.'],
+        voiceLines: ['Votre demande est enregistrée. Si ce numéro a déjà un compte MOSOLO, il est conservé, sans doublon. L’inscription est gratuite.'],
+      };
+    }
+    const tp = this.ctx.taxpayers.register({ phone: msisdn, fullName: name, language: s.lang, situation: 'other', kind: 'PERSONNE_PHYSIQUE' });
+    // Téléphone vérifié (N0) UNIQUEMENT si le numéro est attesté par la passerelle signée de l'opérateur : un numéro
+    // saisi par un client (simulateur de démonstration) reste non vérifié.
+    const attested = this.attestees.has(s.id);
+    if (attested) this.ctx.taxpayers.markPhoneVerified(tp.id);
+    this.appelants.delete(s.id);
     this.enrolmentsCreated += 1;
     // Récapitulatif d'enrôlement par SMS (et dans l'espace) : identifiant du compte, sans lien (module 2).
     this.ctx.comms.publish('account.registration.requested', [taxpayerRecipient(this.ctx.taxpayers.get(tp.id))], { reference: tp.iuc }, { entity: 'GOUVERNORAT' });
     this.sessions.update({ ...this.sessions.get(s.id)!, taxpayerId: tp.id });
     this.ctx.audit.append({
       actor: { kind: 'public', id: `canal-${s.channel.toLowerCase()}` }, action: 'canaux.session.enrolled', resourceType: 'taxpayer', resourceId: tp.id,
-      details: { sessionId: s.id, channel: s.channel, consent: 'CONFIRMATION_CLAVIER', level: 'N0' },
+      details: { sessionId: s.id, channel: s.channel, consent: 'CONFIRMATION_CLAVIER', level: 'N0', phoneAttested: attested },
     });
     return {
       node: 'ENROL_DONE', end: true, title: `Compte créé. Identifiant ${tp.iuc}`,
@@ -304,8 +337,19 @@ export class ChannelEngine {
   private requireAuth(s: ChannelSession, intent: string): Screen {
     if (s.authenticated) return this.goIntent(s, intent);
     this.sessions.update({ ...s, pendingIntent: intent });
-    if (s.taxpayerId) return { node: 'PIN', title: 'Saisissez votre code secret (4 chiffres)', inputHint: 'Saisissez votre code secret à quatre chiffres.' };
-    return { node: 'ID_CARD', title: 'Saisissez le numéro de votre carte MOSOLO (12 chiffres) ou le numéro de votre objet', inputHint: 'Saisissez les douze chiffres de votre carte MOSOLO, ou le numéro de votre objet.' };
+    // Invite IDENTIQUE pour un numéro connu ou inconnu (aucun oracle d'existence) : code secret OU carte / objet.
+    return { node: s.taxpayerId ? 'PIN' : 'ID_CARD', ...AUTH_PROMPT };
+  }
+
+  /**
+   * Code secret saisi depuis un numéro sans compte : même réponse qu'un code erroné (aucun oracle) ; après le nombre
+   * maximal d'essais de la session, même écran de blocage.
+   */
+  private fakePin(s: ChannelSession): Screen {
+    const essais = Number(s.data.essaisCode ?? '0') + 1;
+    this.sessions.update({ ...s, data: { ...s.data, essaisCode: String(essais) } });
+    if (essais >= MAX_PIN_ATTEMPTS) return { node: 'FIN', title: 'Accès bloqué 15 minutes après plusieurs codes erronés.', end: true };
+    return { node: 'ID_CARD', title: 'Code incorrect. Saisissez votre code secret', inputHint: 'Code incorrect. Saisissez à nouveau votre code secret.' };
   }
 
   /**
@@ -327,6 +371,8 @@ export class ChannelEngine {
   }
 
   private onCard(s: ChannelSession, input: string): Screen {
+    // Code à 4 chiffres saisi à l'invite commune : vrai contrôle pour un compte connu, réponse neutre sinon.
+    if (/^\d{4}$/.test(input.trim())) return s.taxpayerId ? this.onPin(s, input) : this.fakePin(s);
     const n = normalizeCardNumber(input);
     const card = n ? this.cards.byNumber(n) : undefined;
     if (!card) {
@@ -345,6 +391,8 @@ export class ChannelEngine {
   }
 
   private onPin(s: ChannelSession, input: string): Screen {
+    // Invite commune « code ou carte » : une saisie autre qu'un code à 4 chiffres désigne une carte ou un objet.
+    if (!/^\d{4}$/.test(input.trim()) && !s.cardNumber && !s.data.objectId) return this.onCard(s, input);
     const tpId = s.taxpayerId!;
     const r = this.cards.checkPin(tpId, input, PIN_LOCK_MS, MAX_PIN_ATTEMPTS);
     if (r === 'ABSENT') return { node: 'FIN', title: 'Aucun code secret pour ce compte. Activez-le au guichet MOSOLO ou auprès d’un agent.', end: true };

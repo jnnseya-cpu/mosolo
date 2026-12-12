@@ -51,6 +51,8 @@ export function registerIntegriteRoutes(app: FastifyInstance, ctx: AppContext, s
   /* ---------------- Public : ligne de signalement ---------------- */
   app.post('/v1/public/integrite/reports', async (req, reply) => {
     const body = parse(reportBody, req.body);
+    // Plafond quotidien par adresse réseau (`req.ip`, jamais un en-tête fourni par le client).
+    svc.admitPublic(`ip:${req.ip || 'inconnu'}`);
     const key = req.headers['idempotency-key'];
     if (key) {
       const k = IdempotencyStore.requireKey(key);

@@ -22,10 +22,42 @@ const registrationSchema = z.object({
   intentions: z.array(z.enum(['PROPRIETAIRE', 'LOCATAIRE', 'EXPLOITANT'])).max(3).optional(),
 }).strict();
 
+/**
+ * Durée pendant laquelle une inscription publique NON VÉRIFIÉE réserve son numéro (le temps de recevoir et saisir le
+ * code) — par défaut 1 heure, à confirmer par le maître d'ouvrage. Passé ce délai, le vrai titulaire du numéro peut
+ * s'inscrire : le numéro n'est réservé durablement qu'une fois vérifié.
+ */
+export const RESERVATION_NON_VERIFIEE_MS = 60 * 60_000;
+
 export function registerIdentityRoutes(app: FastifyInstance, ctx: AppContext): void {
+  // Comptes créés par l'inscription publique dans ce processus : seuls ceux-ci peuvent voir leur numéro NON VÉRIFIÉ
+  // libéré (jamais un compte assisté, repris, ou de démonstration).
+  const inscriptionsPubliques = new Set<string>();
+
+  /** Inscription publique « nue » restée sans vérification au-delà du délai de réservation : numéro libérable. */
+  const liberable = (phone: string): string | null => {
+    const tel = phone.replace(/[\s-]/g, '');
+    if (!tel) return null;
+    const t = ctx.taxpayers.taxpayers.findOne((x) => x.phone === tel);
+    if (!t || !inscriptionsPubliques.has(t.id)) return null;
+    if (t.phoneVerifiedAt || t.assisted || t.importedFrom || t.status === 'FUSIONNE' || t.verificationLevel !== 'N0') return null;
+    if (ctx.clock.now().getTime() - Date.parse(t.createdAt) < RESERVATION_NON_VERIFIEE_MS) return null;
+    if (ctx.taxpayers.taxpayers.findOne((x) => x.mergedInto === t.id)) return null;
+    if (ctx.users.all().some((u) => u.taxpayerId === t.id)) return null;
+    if (ctx.objects.byTaxpayer(t.id).length || ctx.assessment.byTaxpayer(t.id).length) return null;
+    if (ctx.compteUnique.fiches().some((f) => f.taxpayerId === t.id)) return null;
+    return t.id;
+  };
+
   app.post('/v1/registrations', async (req, reply) => {
     const body = parse(registrationSchema, req.body);
+    const squat = liberable(body.phone);
+    if (squat) {
+      ctx.taxpayers.releaseUnverifiedPhone(squat, 'Nouvelle inscription du numéro après le délai de réservation d’une inscription non vérifiée.');
+      inscriptionsPubliques.delete(squat);
+    }
     const tp = ctx.taxpayers.register(body as Parameters<typeof ctx.taxpayers.register>[0]);
+    inscriptionsPubliques.add(tp.id);
     return reply.code(201).send({ taxpayerId: tp.id, iuc: tp.iuc, verificationLevel: tp.verificationLevel });
   });
 
