@@ -5,8 +5,8 @@
  *  - empreintes de mots de passe scrypt (sel aléatoire, comparaison à temps constant).
  */
 import {
-  createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomInt, scryptSync,
-  sign as edSign, timingSafeEqual, verify as edVerify, type KeyObject,
+  createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomInt, scrypt, scryptSync,
+  sign as edSign, timingSafeEqual, verify as edVerify, type KeyObject, type ScryptOptions,
 } from 'node:crypto';
 
 // ------------------------------------------------------------------------------------------------ JWT (EdDSA)
@@ -176,6 +176,28 @@ export function hashPassword(password: string, salt = randomBytes(16)): Password
 
 export function verifyPassword(password: string, h: PasswordHash): boolean {
   const got = scryptSync(password.normalize('NFKC'), Buffer.from(h.salt, 'base64'), 32, { N: h.n, r: h.r, p: h.p });
+  const want = Buffer.from(h.hash, 'base64');
+  return got.length === want.length && timingSafeEqual(got, want);
+}
+
+/**
+ * Dérivation scrypt ASYNCHRONE (audit de sécurité du 12/12/2026) : le calcul part dans le réservoir de fils de libuv
+ * au lieu de bloquer la boucle d'événements. Toute vérification atteignable par une requête (connexion, garde d'accès
+ * à la démonstration) passe par ces fonctions ; les versions synchrones restent pour l'amorçage et les outils.
+ */
+export function scryptAsync(password: string | Buffer, salt: Buffer, keylen: number, opts: ScryptOptions): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, keylen, opts, (err, key) => (err ? reject(err) : resolve(key)));
+  });
+}
+
+export async function hashPasswordAsync(password: string, salt = randomBytes(16)): Promise<PasswordHash> {
+  const hash = await scryptAsync(password.normalize('NFKC'), salt, 32, { N: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p });
+  return { alg: 'scrypt', n: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p, salt: salt.toString('base64'), hash: hash.toString('base64') };
+}
+
+export async function verifyPasswordAsync(password: string, h: PasswordHash): Promise<boolean> {
+  const got = await scryptAsync(password.normalize('NFKC'), Buffer.from(h.salt, 'base64'), 32, { N: h.n, r: h.r, p: h.p });
   const want = Buffer.from(h.hash, 'base64');
   return got.length === want.length && timingSafeEqual(got, want);
 }

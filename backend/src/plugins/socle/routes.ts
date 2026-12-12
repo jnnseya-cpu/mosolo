@@ -26,6 +26,8 @@ const loginSchema = z.discriminatedUnion('method', [
     method: z.literal('password'), login: z.string().min(1).max(120), password: z.string().min(1).max(200),
     // Secours TOTP d'un rôle sensible détenteur d'une clé d'accès : motif obligatoire (journalisé, alerté).
     fallbackReason: z.string().trim().max(300).optional(),
+    // Compte verrouillé (audit du 12/12/2026) : le titulaire présente ENSEMBLE mot de passe et code TOTP.
+    totp: z.string().regex(/^\d{6}$/, 'code à 6 chiffres attendu').optional(),
   }).strict(),
   z.object({ method: z.literal('phone'), phone: z.string().min(6).max(24) }).strict(),
 ]);
@@ -111,7 +113,7 @@ export function registerSocleRoutes(app: FastifyInstance, ctx: AppContext, svc: 
   // ---------------------------------------------------------------- Connexion
   app.post('/v1/auth/login', async (req) => {
     const body = parse(loginSchema, req.body);
-    return body.method === 'password' ? idp.loginWithPassword(body.login, body.password, req, body.fallbackReason) : idp.loginWithPhone(body.phone, req);
+    return body.method === 'password' ? idp.loginWithPassword(body.login, body.password, req, body.fallbackReason, body.totp) : idp.loginWithPhone(body.phone, req);
   });
 
   app.post('/v1/auth/otp', async (req) => {
@@ -175,12 +177,17 @@ export function registerSocleRoutes(app: FastifyInstance, ctx: AppContext, svc: 
     const u = requireUser(req);
     if (!u.roles.some((r) => r !== 'R30')) throw unprocessable('NOT_A_WORK_ACCOUNT', 'Les clés d’accès sont proposées aux comptes de travail.');
     requireAcr(u, ACR.MFA);
+    // Clé obligatoire : session PHR exigée ; jamais depuis une session de secours TOTP (audit du 12/12/2026).
+    idp.assertPasskeyRegistrationAllowed(u, req);
     return svc.passkeys.registrationOptions(u);
   });
   app.post('/v1/auth/passkeys/registration/verify', async (req, reply) => {
     const u = requireUser(req);
     requireAcr(u, ACR.MFA);
     const b = parse(z.object({ challengeId: z.string().min(8).max(80), response: z.record(z.string(), z.unknown()), label: z.string().trim().max(60).optional() }).strict(), req.body);
+    // Défi inconnu ou déjà utilisé : 401 comme auparavant ; puis contrôle de la session (PHR / secours, 12/12/2026).
+    svc.passkeys.assertPendingRegistration(b.challengeId, u.id);
+    idp.assertPasskeyRegistrationAllowed(u, req);
     return reply.code(201).send(await svc.passkeys.register(u, { challengeId: b.challengeId, response: b.response as never, ...(b.label ? { label: b.label } : {}) }, req));
   });
   app.post('/v1/auth/passkeys/authentication/options', async (req) => {
@@ -195,7 +202,17 @@ export function registerSocleRoutes(app: FastifyInstance, ctx: AppContext, svc: 
   app.post<{ Params: { id: string } }>('/v1/auth/passkeys/:id/revoke', async (req) => {
     const u = requireUser(req);
     requireAcr(u, ACR.MFA);
-    return svc.passkeys.revoke(u, req.params.id, parse(revokeSchema, req.body ?? { reason: 'Révocation par l’utilisateur' }).reason);
+    const out = svc.passkeys.revoke(u, req.params.id, parse(revokeSchema, req.body ?? { reason: 'Révocation par l’utilisateur' }).reason);
+    // Révocation depuis une session de SECOURS TOTP (audit du 12/12/2026) : admise (titulaire ayant perdu sa clé),
+    // mais signalée à la sécurité — un code hameçonné pourrait servir à retirer la clé du titulaire.
+    if (u.auth?.amr?.includes('secours')) {
+      ctx.alerts.raise({
+        type: 'CLE_ACCES_REVOQUEE_EN_SECOURS', severity: 'HIGH', source: 'socle:passkeys', actor: { kind: 'user', id: u.id, roles: u.roles },
+        detail: `Clé d’accès de ${u.id} révoquée depuis une session ouverte par code de secours : vérifier auprès du titulaire.`,
+        context: { userId: u.id, automaticEffect: 'AUCUN' },
+      });
+    }
+    return out;
   });
 
   // ---------------------------------------------------------------- Démonstration

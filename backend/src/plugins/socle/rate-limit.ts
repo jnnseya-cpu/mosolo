@@ -173,3 +173,48 @@ export function installRateLimit(app: FastifyInstance, ctx: AppContext, config: 
     }
   });
 }
+
+// ------------------------------------------------------------------------------------------------ Seau à jetons
+// Audit de sécurité du 12/12/2026 : la limitation ci-dessus est réglable (désactivable par MOSOLO_RATE_LIMIT=off) et
+// s'applique après le garde d'accès à la démonstration. Les tentatives qui déclenchent une dérivation de clé coûteuse
+// (scrypt : connexion par mot de passe, mot de passe d'accès à la démonstration) ont donc, EN PLUS, leur propre budget
+// par adresse IP, vérifié AVANT toute dérivation : un attaquant anonyme ne peut plus saturer le processeur.
+
+/** Budget de tentatives par IP — PAR DÉFAUT — à confirmer par le maître d'ouvrage : 10 tentatives par minute. */
+export const DEFAULT_ATTEMPT_BUDGET = { capacity: 10, refillMs: 60_000 };
+
+/** Budget lu dans l'environnement (MOSOLO_TENTATIVES_PAR_MINUTE), sinon valeur par défaut. */
+export function attemptBudgetFromEnv(env: NodeJS.ProcessEnv = process.env): { capacity: number; refillMs: number } {
+  const n = Number.parseInt(env.MOSOLO_TENTATIVES_PAR_MINUTE ?? '', 10);
+  return { capacity: Number.isFinite(n) && n > 0 ? n : DEFAULT_ATTEMPT_BUDGET.capacity, refillMs: DEFAULT_ATTEMPT_BUDGET.refillMs };
+}
+
+/**
+ * Seau à jetons par clé : `capacity` jetons, rechargés linéairement en `refillMs`. Une tentative consomme un jeton ;
+ * seau vide : refus avec délai d'attente (secondes) jusqu'au prochain jeton. Aucune sanction : refus temporaire.
+ */
+export class TokenBucket {
+  private readonly buckets = new Map<string, { tokens: number; at: number }>();
+
+  constructor(readonly capacity: number, readonly refillMs: number) {}
+
+  take(key: string, nowMs: number): { allowed: boolean; retryAfterS: number } {
+    const rate = this.capacity / this.refillMs;
+    const b = this.buckets.get(key) ?? { tokens: this.capacity, at: nowMs };
+    b.tokens = Math.min(this.capacity, b.tokens + Math.max(0, nowMs - b.at) * rate);
+    b.at = nowMs;
+    if (b.tokens < 1) {
+      this.buckets.set(key, b);
+      return { allowed: false, retryAfterS: Math.max(1, Math.ceil((1 - b.tokens) / rate / 1000)) };
+    }
+    b.tokens -= 1;
+    this.buckets.set(key, b);
+    if (this.buckets.size > 50_000) this.prune(nowMs);
+    return { allowed: true, retryAfterS: 0 };
+  }
+
+  private prune(nowMs: number): void {
+    // Seau plein depuis (au moins) une période complète : sans information, supprimé.
+    for (const [k, b] of this.buckets) if (nowMs - b.at >= this.refillMs) this.buckets.delete(k);
+  }
+}

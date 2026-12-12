@@ -1,7 +1,9 @@
 #!/bin/sh
 # =====================================================================================================================
 # KINSHASA MOSOLO — point d'entrée de l'image (Dockerfile). Un seul argument choisit le mode ; sans argument :
-# MOSOLO_MODE, sinon « demo » (comportement historique de l'image : démonstration en mémoire).
+# MOSOLO_MODE. Audit de sécurité du 12/12/2026 : plus de mode « demo » implicite — sans argument ni MOSOLO_MODE, le
+# conteneur REFUSE de démarrer (un oubli de configuration ne doit jamais ouvrir une démonstration, en-tête x-demo-user
+# et identifiants publics compris). Le mode « demo » reste disponible, demandé explicitement.
 #
 #   demo            démonstration en mémoire (--demo) — données de démonstration NON CONTRACTUELLES
 #   production      production : NODE_ENV=production, PostgreSQL obligatoire, jamais --demo (persistence/server.ts)
@@ -21,7 +23,11 @@ for v in $(env | sed -n 's/^\(\(MOSOLO\|KODA\|BITRIPAY\|SMS\|SVI\|WHATSAPP\|POST
   unset "$v"
 done
 
-mode="${1:-${MOSOLO_MODE:-demo}}"
+mode="${1:-${MOSOLO_MODE:-}}"
+if [ -z "$mode" ]; then
+  echo "Refus de démarrer : aucun mode indiqué. Précisez le mode en argument (demo, production, migrate, backup-once…) ou par la variable MOSOLO_MODE (ex. MOSOLO_MODE=production). Le mode démonstration n'est plus choisi par défaut." >&2
+  exit 64
+fi
 [ "$#" -gt 0 ] && shift
 
 journal() { echo "[mosolo] $(date -u +%Y-%m-%dT%H:%M:%SZ) $*"; }

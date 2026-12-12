@@ -50,7 +50,8 @@ export function createSoclePlugin(opts: SocleOptions = {}): MosoloPlugin<SocleSe
       });
       registerBearerVerifier(ctx.users, (token) => idp.verifyAccessToken(token));
       const persistence = opts.persistence === undefined ? getActivePersistence() ?? null : opts.persistence;
-      const passkeys = new PasskeyService(ctx, webauthnFromEnv());
+      // Identifiants leurres des clés d'accès : dérivés de la clé de signature des jetons (stable), sinon aléatoires.
+      const passkeys = new PasskeyService(ctx, webauthnFromEnv(), process.env.MOSOLO_JWT_PRIVATE_KEY || opts.idp?.jwtPrivateKeyPem);
       idp.attachPasskeys(passkeys);
       const bulk = new BulkExportService(ctx, () => redactExportRows(collectRows(ctx)).rows);
       return { idp, rateLimit: opts.rateLimit ?? rateLimitFromEnv(), persistence, passkeys, bulk, mtls: mtlsFromEnv() };

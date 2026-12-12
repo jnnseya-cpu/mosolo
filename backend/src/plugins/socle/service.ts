@@ -9,6 +9,16 @@
  *  - Jeton d'accès JWT EdDSA (15 min) lié à une session serveur (révocable, expiration absolue, appareil partagé = 30 min).
  *  - Verrouillage temporaire après 5 échecs (15 min) : mesure de sécurité automatique, sans effet sur les droits ni
  *    sur le dossier fiscal ; journalisée, notifiée à l'intéressé.
+ *  - Audit de sécurité du 12/12/2026 (ajouts, rien retiré) :
+ *     · budget CUMULÉ d'échecs de code SMS par numéro (10 par 24 h — par défaut, à confirmer) : au-delà, connexion par
+ *       ce numéro suspendue pour le reste de la fenêtre et alerte de sécurité ; réponse identique numéro connu ou non ;
+ *     · identifiant inconnu : mêmes compteurs d'échecs et même réponse 429 qu'un identifiant connu (pas d'énumération) ;
+ *     · compte verrouillé : le titulaire légitime passe en présentant ENSEMBLE le bon mot de passe et un TOTP valide
+ *       (le verrouillage cible la devinette, pas le titulaire) ; journalisé et alerté ;
+ *     · scrypt asynchrone et budget de tentatives par IP vérifié AVANT toute dérivation (déni de service) ;
+ *     · identifiants de démonstration refusés hors démonstration (sauf préproduction explicite MOSOLO_DEMO_CREDENTIALS) ;
+ *     · enregistrement d'une clé d'accès : session PHR exigée quand la clé est obligatoire, jamais depuis une
+ *       session de secours TOTP.
  */
 import { randomUUID } from 'node:crypto';
 import type { RoleCode } from '@mosolo/shared';
@@ -19,9 +29,10 @@ import { ApiError, badRequest, forbidden, notFound, unauthorized } from '../../c
 import { InMemoryRepository } from '../../core/repository.js';
 import { userRecipient } from '../../modules/identity/recipients.js';
 import {
-  JwtSigner, base32Encode, hashPassword, otpauthUri, randomDigits, safeEqualStr, sha256b64u, totp, verifyPassword, verifyTotp,
+  JwtSigner, base32Encode, hashPassword, hashPasswordAsync, otpauthUri, randomDigits, safeEqualStr, sha256b64u, totp, verifyPasswordAsync, verifyTotp,
   type JwtClaims, type PasswordHash,
 } from './tokens.js';
+import { TokenBucket, attemptBudgetFromEnv } from './rate-limit.js';
 import { createHash } from 'node:crypto';
 import { securityBool } from '../integrite/gouvernance/parametres-securite.js';
 import type { PasskeyService } from './passkeys.js';
@@ -36,6 +47,12 @@ export const LOCK_MS = 15 * 60_000;
 /** Codes SMS par numéro (connu ou non, anti-énumération) sur la fenêtre glissante : borne l'envoi et la devinette. */
 export const MAX_PHONE_CHALLENGES = 5;
 export const PHONE_CHALLENGE_WINDOW_MS = 15 * 60_000;
+/**
+ * Budget CUMULÉ d'échecs de code SMS par numéro (connu ou non) — PAR DÉFAUT — à confirmer par le maître d'ouvrage :
+ * 10 échecs sur 24 h glissantes. Au-delà : connexion par ce numéro suspendue pour le reste de la fenêtre, alerte.
+ */
+export const MAX_PHONE_CODE_FAILURES = 10;
+export const PHONE_FAILURE_WINDOW_MS = 24 * 3_600_000;
 const SESSION_TTL_MS = { agent: 8 * 3_600_000, sensitive: 4 * 3_600_000, taxpayer: 12 * 3_600_000, shared: 30 * 60_000 };
 
 /** Rôles sensibles (DM 28 § 31 : Trésor, coffre, juristes publicateurs, administrateurs, direction). */
@@ -134,6 +151,17 @@ export interface IdpOptions {
   jwtPrivateKeyPem?: string;
   /** Semer les identifiants de démonstration (défaut : mode démonstration actif ou MOSOLO_DEMO_CREDENTIALS=true). */
   demoCredentials?: boolean;
+  /**
+   * Budget de tentatives de connexion par mot de passe, par IP, vérifié avant toute dérivation scrypt (défaut :
+   * MOSOLO_TENTATIVES_PAR_MINUTE, sinon 10 par minute — par défaut, à confirmer). `false` : désactivé (tests ciblés).
+   */
+  attemptBudget?: { capacity: number; refillMs: number } | false;
+}
+
+/** Échecs d'un identifiant INCONNU (empreinte seule) : même verrouillage qu'un identifiant connu, anti-énumération. */
+interface UnknownLoginState {
+  failed: number;
+  lockedUntil?: number;
 }
 
 /** Empreinte du mot de passe de démonstration, calculée une fois par processus (scrypt est volontairement coûteux). */
@@ -164,9 +192,15 @@ export class IdentityProviderService {
   readonly signer: JwtSigner;
   readonly issuer: string;
   private readonly demoCredentialsEnabled: boolean;
+  /** Budget de tentatives par IP (null : désactivé). */
+  private readonly attempts: TokenBucket | null;
+  /** Identifiants inconnus : compteurs d'échecs par empreinte (mémoire bornée ; jamais l'identifiant en clair). */
+  private readonly unknownLogins = new Map<string, UnknownLoginState>();
 
   constructor(private readonly ctx: AppContext, opts: IdpOptions = {}) {
     this.issuer = opts.issuer ?? ISSUER_DEFAULT;
+    const budget = opts.attemptBudget === undefined ? attemptBudgetFromEnv() : opts.attemptBudget;
+    this.attempts = budget ? new TokenBucket(budget.capacity, budget.refillMs) : null;
     this.signer = new JwtSigner(opts.jwtPrivateKeyPem);
     this.demoCredentialsEnabled = opts.demoCredentials ?? (isDemoMode() || process.env.MOSOLO_DEMO_CREDENTIALS === 'true');
     // Mot de passe connu et secrets TOTP dérivés de l'identifiant : jamais en production, quelle que soit l'origine du réglage.
@@ -240,21 +274,62 @@ export class IdentityProviderService {
     return this.openSession(user, ACR.PHR, ['hwk', 'user', 'mfa'], false, req);
   }
 
-  /** Étape 1, compte de travail : identifiant + mot de passe → défi TOTP. */
-  loginWithPassword(login: string, password: string, req: FastifyRequest, fallbackReason?: string): LoginChallengeResponse {
+  /**
+   * Budget de tentatives par adresse IP (audit du 12/12/2026), consommé AVANT toute dérivation de clé : 429 avec
+   * Retry-After au-delà. Mesure temporaire et automatique, sans effet sur aucun compte.
+   */
+  private takeAttempt(req: FastifyRequest): void {
+    if (!this.attempts) return;
+    const r = this.attempts.take(`ip:${req.ip}`, this.now().getTime());
+    if (r.allowed) return;
+    this.auditAuth('auth.login.ip_throttled', `ip:${req.ip}`, 'DENIED', req, { retryAfter: r.retryAfterS });
+    throw new ApiError(429, 'LOGIN_ATTEMPTS_THROTTLED', `Trop de tentatives de connexion depuis cette adresse : réessayez dans ${r.retryAfterS} s.`, { retryAfter: r.retryAfterS, retryAfterSeconds: r.retryAfterS });
+  }
+
+  /** Verrouillage en cours (identifiant connu ou inconnu) : échéance en millisecondes, sinon undefined. */
+  private lockedUntilMs(cred: Credential | undefined, unknownKey: string | undefined, nowMs: number): number | undefined {
+    const until = cred ? (cred.lockedUntil ? Date.parse(cred.lockedUntil) : undefined) : unknownKey ? this.unknownLogins.get(unknownKey)?.lockedUntil : undefined;
+    return until !== undefined && until > nowMs ? until : undefined;
+  }
+
+  /** Identifiants de démonstration hors démonstration (base restaurée, réglage oublié) : refusés (audit du 12/12/2026). */
+  private demoCredentialRefused(cred: Credential): boolean {
+    return cred.demo && !isDemoMode() && !this.demoCredentialsEnabled;
+  }
+
+  /**
+   * Étape 1, compte de travail : identifiant + mot de passe → défi TOTP.
+   * Compte verrouillé : seule une requête présentant ENSEMBLE le bon mot de passe et un TOTP valide (`totpCode`) ouvre
+   * directement la session (le titulaire légitime n'est pas bloqué par un tiers) ; sinon 429, identique que le mot de
+   * passe soit juste ou non et que l'identifiant existe ou non.
+   */
+  async loginWithPassword(login: string, password: string, req: FastifyRequest, fallbackReason?: string, totpCode?: string): Promise<LoginChallengeResponse | TokenResponse> {
+    // Budget par IP AVANT la dérivation scrypt (déni de service par calcul).
+    this.takeAttempt(req);
     const cred = this.credentials.findOne((c) => c.login === login);
     const user = cred ? this.ctx.users.get(cred.id) : undefined;
     const now = this.now();
-    if (cred?.lockedUntil && new Date(cred.lockedUntil) > now) {
-      const retryAfter = Math.ceil((new Date(cred.lockedUntil).getTime() - now.getTime()) / 1000);
-      this.auditAuth('auth.login.failed', cred.id, 'DENIED', req, { reason: 'LOCKED' });
-      throw new ApiError(429, 'LOGIN_TEMPORARILY_LOCKED', `Trop d'échecs : connexion suspendue temporairement (${Math.ceil(retryAfter / 60)} min). Aucune autre conséquence sur le compte.`, { retryAfter });
+    const unknownKey = cred ? undefined : sha256b64u(login);
+    const subject = cred ? cred.id : `login:${unknownKey!.slice(0, 12)}`;
+    const lockedUntil = this.lockedUntilMs(cred, unknownKey, now.getTime());
+    const lockedError = () => {
+      const retryAfter = Math.ceil((lockedUntil! - now.getTime()) / 1000);
+      return new ApiError(429, 'LOGIN_TEMPORARILY_LOCKED', `Trop d'échecs : connexion suspendue temporairement (${Math.ceil(retryAfter / 60)} min). Aucune autre conséquence sur le compte.`, { retryAfter, retryAfterSeconds: retryAfter });
+    };
+    if (lockedUntil !== undefined && !totpCode) {
+      this.auditAuth('auth.login.failed', subject, 'DENIED', req, { reason: 'LOCKED' });
+      throw lockedError();
     }
     // Toujours un calcul scrypt, même pour un identifiant inconnu : temps de réponse indépendant de l'existence du compte.
-    const passwordOk = verifyPassword(password, cred?.passwordHash ?? (decoyHash ??= hashPassword(randomUUID())));
+    const passwordOk = await verifyPasswordAsync(password, cred?.passwordHash ?? (decoyHash ??= await hashPasswordAsync(randomUUID())));
+    if (lockedUntil !== undefined) return this.lockedLogin(cred, user, passwordOk, totpCode!, subject, req, lockedError, fallbackReason);
     if (!cred || !user || !cred.passwordHash || !passwordOk) {
       if (cred) this.recordFailure(cred, req);
-      else this.auditAuth('auth.login.failed', `login:${sha256b64u(login).slice(0, 12)}`, 'FAILURE', req, { reason: 'UNKNOWN_OR_BAD_PASSWORD' });
+      else this.recordUnknownFailure(unknownKey!, req);
+      throw unauthorized('INVALID_CREDENTIALS', 'Identifiant ou mot de passe incorrect.');
+    }
+    if (this.demoCredentialRefused(cred)) {
+      this.auditAuth('auth.login.failed', cred.id, 'DENIED', req, { reason: 'DEMO_CREDENTIAL_OUTSIDE_DEMO' });
       throw unauthorized('INVALID_CREDENTIALS', 'Identifiant ou mot de passe incorrect.');
     }
     if (this.accountClosed(user.id)) {
@@ -274,6 +349,51 @@ export class IdentityProviderService {
     return { challengeId: ch.id, method: 'totp', expiresAt: ch.expiresAt };
   }
 
+  /**
+   * Connexion pendant un verrouillage : mot de passe ET TOTP valides ensemble ⇒ session (journalisée, alertée) ;
+   * sinon la même réponse 429 que sans TOTP (rien n'indique lequel des deux facteurs est faux).
+   */
+  private lockedLogin(
+    cred: Credential | undefined, user: User | undefined, passwordOk: boolean, totpCode: string, subject: string,
+    req: FastifyRequest, lockedError: () => ApiError, fallbackReason?: string,
+  ): TokenResponse {
+    const now = this.now();
+    const step = cred?.totpSecret && passwordOk ? verifyTotp(cred.totpSecret, totpCode, now) : null;
+    const totpOk = step !== null && (cred?.lastTotpStep === undefined || step > cred.lastTotpStep);
+    if (!cred || !user || !passwordOk || !totpOk || this.demoCredentialRefused(cred)) {
+      this.auditAuth('auth.login.failed', subject, 'DENIED', req, { reason: 'LOCKED', lockBypassAttempt: true });
+      throw lockedError();
+    }
+    if (this.accountClosed(user.id)) {
+      this.auditAuth('auth.login.failed', user.id, 'DENIED', req, { reason: 'ACCOUNT_REVOKED' });
+      throw forbidden('ACCOUNT_REVOKED', 'Compte révoqué ou expiré : connexion refusée. Contactez l’administrateur de votre entité.');
+    }
+    const fallback = fallbackReason?.trim();
+    const enforced = this.passkeyEnforced(user);
+    if (enforced && (!fallback || fallback.length < 10)) {
+      this.auditAuth('auth.login.passkey_required', user.id, 'DENIED', req, {});
+      throw forbidden('PASSKEY_REQUIRED', 'Rôle sensible : connectez-vous avec votre clé d’accès (FIDO2). En cas d’indisponibilité, déclarez un motif de secours (10 caractères minimum) : la connexion par code sera journalisée et signalée à la sécurité.');
+    }
+    // Pas TOTP consommé (anti-rejeu) ; le verrouillage reste en place pour les autres tentatives (devinette).
+    this.credentials.update({ ...cred, lastTotpStep: step });
+    this.auditAuth('auth.login.lock_bypass', user.id, 'SUCCESS', req, { lockedUntil: cred.lockedUntil });
+    this.ctx.alerts.raise({
+      type: 'CONNEXION_PENDANT_VERROUILLAGE', severity: 'MEDIUM', source: 'socle:idp', actor: { kind: 'user', id: user.id, roles: user.roles },
+      detail: `Compte ${user.id} verrouillé après des échecs répétés : connexion du titulaire par mot de passe ET code TOTP valides. Vérifier l’origine des échecs.`,
+      context: { userId: user.id, automaticEffect: 'AUCUN' },
+    });
+    const amr = ['pwd', 'otp', 'mfa'];
+    if (enforced && fallback) {
+      amr.push('secours');
+      this.auditAuth('auth.login.totp_fallback', user.id, 'SUCCESS', req, { reason: fallback.slice(0, 300) });
+      this.ctx.alerts.raise({
+        type: 'CONNEXION_SECOURS_TOTP', severity: 'MEDIUM', source: 'socle:passkeys', actor: { kind: 'user', id: user.id, roles: user.roles },
+        detail: `Rôle sensible ${user.id} connecté par code de secours au lieu de sa clé d’accès (motif : ${fallback.slice(0, 300)}).`, context: { userId: user.id, automaticEffect: 'AUCUN' },
+      });
+    }
+    return this.openSession(user, ACR.MFA, amr, false, req);
+  }
+
   /** Étape 1, contribuable : téléphone → code par SMS. Réponse identique si le numéro est inconnu (anti-énumération). */
   loginWithPhone(phoneRaw: string, req: FastifyRequest): LoginChallengeResponse {
     const phone = normalizePhone(phoneRaw);
@@ -282,6 +402,12 @@ export class IdentityProviderService {
     const user = tp ? this.taxpayerUser(tp.id) : undefined;
     // Limite par numéro (connu ou non : réponse identique) ; un nouveau code remplace le précédent (un seul défi ouvert).
     const subject = sha256b64u(`tel:${phone}`);
+    // Budget cumulé d'échecs (audit du 12/12/2026) : numéro connu ou non, même réponse.
+    const budget = this.phoneFailures(subject);
+    if (budget.failures >= MAX_PHONE_CODE_FAILURES) {
+      this.auditAuth('auth.otp.locked', `tel:${subject.slice(0, 12)}`, 'DENIED', req, { failures: budget.failures, windowHours: PHONE_FAILURE_WINDOW_MS / 3_600_000 });
+      throw this.phoneLockedError(budget.oldest);
+    }
     const since = new Date(this.now().getTime() - PHONE_CHALLENGE_WINDOW_MS).toISOString();
     const recent = this.challenges.find((c) => c.subject === subject && c.createdAt >= since);
     if (recent.length >= MAX_PHONE_CHALLENGES) {
@@ -313,6 +439,15 @@ export class IdentityProviderService {
       this.challenges.update({ ...ch, status: 'EXPIRE' });
       throw unauthorized('CHALLENGE_EXPIRED', 'Code expiré : demandez un nouveau code.');
     }
+    // Budget cumulé par numéro atteint (audit du 12/12/2026) : plus aucun essai sur ce défi, même réponse connu/inconnu.
+    if (ch.method === 'sms-otp' && ch.subject) {
+      const budget = this.phoneFailures(ch.subject);
+      if (budget.failures >= MAX_PHONE_CODE_FAILURES) {
+        this.challenges.update({ ...ch, status: 'EPUISE' });
+        this.auditAuth('auth.otp.locked', `tel:${ch.subject.slice(0, 12)}`, 'DENIED', req, { failures: budget.failures, challengeId: ch.id });
+        throw this.phoneLockedError(budget.oldest);
+      }
+    }
     const attempts = ch.attempts + 1;
     const user = ch.userId ? this.ctx.users.get(ch.userId) : undefined;
     let ok = false;
@@ -325,8 +460,13 @@ export class IdentityProviderService {
       ok = totpStepUsed !== null && (cred?.lastTotpStep === undefined || totpStepUsed > cred.lastTotpStep);
     }
     if (!ok) {
-      const exhausted = attempts >= MAX_CODE_ATTEMPTS;
+      let exhausted = attempts >= MAX_CODE_ATTEMPTS;
       this.challenges.update({ ...ch, attempts, status: exhausted ? 'EPUISE' : 'EN_ATTENTE' });
+      if (ch.method === 'sms-otp' && ch.subject && this.phoneFailures(ch.subject).failures >= MAX_PHONE_CODE_FAILURES) {
+        exhausted = true;
+        this.challenges.update({ ...this.challenges.get(ch.id)!, status: 'EPUISE' });
+        this.phoneBudgetExhausted(ch.subject, user, req);
+      }
       if (user && ch.method === 'totp') {
         const cred = this.credentials.get(user.id);
         if (cred) this.recordFailure(cred, req);
@@ -508,6 +648,74 @@ export class IdentityProviderService {
     };
     this.challenges.insert(ch);
     return ch;
+  }
+
+  /** Échecs de code SMS d'un numéro (empreinte) sur la fenêtre cumulée, et date du plus ancien défi compté. */
+  private phoneFailures(subject: string): { failures: number; oldest?: string } {
+    const since = new Date(this.now().getTime() - PHONE_FAILURE_WINDOW_MS).toISOString();
+    let failures = 0;
+    let oldest: string | undefined;
+    for (const c of this.challenges.find((x) => x.subject === subject && x.createdAt >= since)) {
+      const f = c.attempts - (c.status === 'UTILISE' ? 1 : 0);
+      if (f <= 0) continue;
+      failures += f;
+      if (!oldest || c.createdAt < oldest) oldest = c.createdAt;
+    }
+    return { failures, ...(oldest ? { oldest } : {}) };
+  }
+
+  private phoneLockedError(oldest?: string): ApiError {
+    const until = (oldest ? Date.parse(oldest) : this.now().getTime()) + PHONE_FAILURE_WINDOW_MS;
+    const retryAfter = Math.max(60, Math.ceil((until - this.now().getTime()) / 1000));
+    return new ApiError(429, 'OTP_LOCKED', 'Trop de codes erronés pour ce numéro : connexion par ce numéro suspendue temporairement. Aucune autre conséquence sur votre dossier.', { retryAfter, retryAfterSeconds: retryAfter });
+  }
+
+  /** Budget cumulé atteint : journalisé et alerté (jamais le numéro en clair) ; aucune autre conséquence. */
+  private phoneBudgetExhausted(subject: string, user: User | undefined, req: FastifyRequest): void {
+    this.auditAuth('auth.otp.locked', `tel:${subject.slice(0, 12)}`, 'DENIED', req, { failures: MAX_PHONE_CODE_FAILURES, windowHours: PHONE_FAILURE_WINDOW_MS / 3_600_000 });
+    this.ctx.alerts.raise({
+      type: 'OTP_SMS_FORCE_BRUTE', severity: 'MEDIUM', source: 'socle:idp',
+      detail: `${MAX_PHONE_CODE_FAILURES} codes SMS erronés en ${PHONE_FAILURE_WINDOW_MS / 3_600_000} h pour un même numéro (empreinte tel:${subject.slice(0, 12)}) : connexion par ce numéro suspendue pour le reste de la fenêtre.`,
+      context: { subject: `tel:${subject.slice(0, 12)}`, ...(user ? { userId: user.id } : {}), ip: req.ip, automaticEffect: 'CONNEXION_PAR_CE_NUMERO_SUSPENDUE_TEMPORAIREMENT' },
+    });
+  }
+
+  /** Échec sur un identifiant INCONNU : même compteur et même verrouillage qu'un identifiant connu (anti-énumération). */
+  private recordUnknownFailure(key: string, req: FastifyRequest): void {
+    const st = this.unknownLogins.get(key) ?? { failed: 0 };
+    const failed = st.failed + 1;
+    const lock = failed >= MAX_PASSWORD_FAILURES;
+    this.unknownLogins.set(key, lock ? { failed: 0, lockedUntil: this.now().getTime() + LOCK_MS } : { ...st, failed });
+    const subject = `login:${key.slice(0, 12)}`;
+    this.auditAuth('auth.login.failed', subject, 'FAILURE', req, { reason: 'UNKNOWN_OR_BAD_PASSWORD', failedAttempts: failed, locked: lock });
+    if (lock) this.auditAuth('auth.login.locked', subject, 'DENIED', req, { lockedMinutes: LOCK_MS / 60_000 });
+    if (this.unknownLogins.size > 50_000) {
+      const nowMs = this.now().getTime();
+      for (const [k, v] of this.unknownLogins) if (!v.lockedUntil || v.lockedUntil <= nowMs) this.unknownLogins.delete(k);
+    }
+  }
+
+  /**
+   * Enregistrement d'une clé d'accès (audit du 12/12/2026) : quand la clé est obligatoire pour ce compte, seule une
+   * session résistante au hameçonnage (PHR, ouverte par une clé) peut en ajouter une ; une session de SECOURS TOTP
+   * n'en ajoute jamais tant que le compte détient une clé (un code hameçonné ne doit pas permettre d'installer la
+   * clé de l'attaquant). En-tête de démonstration (sans session) : comportement inchangé.
+   */
+  assertPasskeyRegistrationAllowed(user: User, req: FastifyRequest): void {
+    if (!user.auth) return;
+    const enforced = this.passkeyEnforced(user);
+    const fallbackSession = (user.auth.amr ?? []).includes('secours');
+    // « Aucune clé » s'entend de toute clé, même révoquée : une session de secours ne peut pas révoquer la clé du
+    // titulaire puis installer la sienne.
+    const everHadPasskey = (this.passkeyService?.().passkeys.find((p) => p.userId === user.id).length ?? 0) > 0;
+    if (fallbackSession && (enforced || everHadPasskey)) {
+      this.auditAuth('auth.passkey.registration_denied', user.id, 'DENIED', req, { reason: 'FALLBACK_SESSION' });
+      throw forbidden('PASSKEY_FALLBACK_SESSION', 'Session ouverte par code de secours : l’ajout d’une clé d’accès exige une connexion par une clé d’accès existante, ou l’intervention de la sécurité.');
+    }
+    if (enforced && user.auth.acr !== ACR.PHR) {
+      this.auditAuth('auth.passkey.registration_denied', user.id, 'DENIED', req, { reason: 'PHR_REQUIRED', acr: user.auth.acr });
+      throw forbidden('PASSKEY_PHR_REQUIRED', 'Clé d’accès obligatoire pour ce compte : connectez-vous avec une clé d’accès existante pour en ajouter une nouvelle.', { acr: user.auth.acr, required: ACR.PHR });
+    }
   }
 
   private recordFailure(cred: Credential, req: FastifyRequest): void {
