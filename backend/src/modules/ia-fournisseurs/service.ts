@@ -39,12 +39,31 @@ const DELAI_MS = 45_000;
 /** Modèles Claude qui acceptent le relais côté serveur en cas de refus (« fallbacks: default »). */
 const CLAUDE_RELAIS = new Set(['claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5']);
 
-/** Masque ce qui pourrait identifier une personne avant tout envoi externe. */
+/**
+ * Masque ce qui pourrait identifier une personne avant tout envoi externe : courriels, coordonnées GPS, identifiants
+ * (IUC compris, quelle que soit la casse), NIF, plaques congolaises (1234AB05, CGO 4567 AB), passeports (2 lettres +
+ * 7 chiffres), numéros de téléphone (indicatif « (+243) » compris).
+ */
 export function caviarder(texte: string): string {
   return texte
     .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[courriel]')
+    // Coordonnées GPS : paire « lat, lon » ou valeur annoncée (lat=, lon=, latitude :…).
+    .replace(/-?\d{1,3}\.\d{3,}\s*[,;]\s*-?\d{1,3}\.\d{3,}/g, '[position]')
+    .replace(/\b(lat|lon|lng|latitude|longitude)\s*[:=]\s*-?\d{1,3}(\.\d+)?/gi, '[position]')
+    // IUC et NIF annoncés, quelle que soit la casse.
+    .replace(/\b(IUC|NIF)\s*(?:n°|no|nº|:|#|-)?\s*(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{4,}\b/gi, (_m, k: string) => `${k} [identifiant]`)
     .replace(/\b[A-Z]{2,5}-[A-Z0-9-]{4,}\b/g, '[identifiant]')
-    .replace(/\+?\d[\d\s.()-]{6,}\d/g, '[numéro]');
+    // Même forme d'identifiant en minuscules (au moins un chiffre : les mots composés ne sont pas touchés).
+    .replace(/\b[A-Za-z]{2,5}-(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{4,}\b/g, '[identifiant]')
+    // Plaques congolaises.
+    .replace(/\bCGO\s?\d{3,4}\s?[A-Z]{1,2}\b/gi, '[plaque]')
+    .replace(/\b\d{4}\s?[A-Z]{2}\s?\d{2}\b/g, '[plaque]')
+    // Passeport (2 lettres + 7 chiffres) puis NIF sans libellé (lettre + 7 chiffres + lettre facultative).
+    .replace(/\b[A-Z]{2}\d{7}\b/g, '[passeport]')
+    .replace(/\b[A-Z]\d{7}[A-Z]?\b/g, '[identifiant]')
+    .replace(/\(?\+?\d[\d\s.()-]{6,}\d/g, '[numéro]')
+    // Indicatif resté seul : « (+243) » ou « +243 ».
+    .replace(/\(\s*\+?\s*243\s*\)|\+243\b/g, '[numéro]');
 }
 
 export interface Demande { tache: string; consigne: string; contenu: string; maxTokens?: number }

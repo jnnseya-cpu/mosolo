@@ -139,8 +139,21 @@ export function registerPreuvesRoutes(app: FastifyInstance, ctx: AppContext, svc
     // sinon un domaine tiers pointant sur ce serveur produirait un document officiel renvoyant vers lui (hameçonnage).
     const base = (process.env.MOSOLO_PUBLIC_URL?.trim() || ctx.integrations.value('MOSOLO_PUBLIC_URL')?.trim())?.replace(/\/+$/, '') || (isDemoMode() ? `${req.protocol}://${req.headers.host ?? 'localhost'}` : null);
     if (!base) return html(reply, lite.page('Impression indisponible', '<p>Version imprimable indisponible : adresse publique officielle non configurée (MOSOLO_PUBLIC_URL).</p><p><a href="/l">Accueil</a></p>'), 503);
-    const r = svc.resolve((req.query.c ?? '').trim(), clientKey(req), 'IMPRIME');
-    return html(reply, await lite.printable(r, base));
+    // Code borné (120 caractères) ; échec de génération du QR ⇒ page claire, jamais une erreur 500.
+    const c = (req.query.c ?? '').trim();
+    if (c.length > lite.MAX_CODE_IMPRESSION) return html(reply, lite.page('Code trop long', `<p>Code trop long (${lite.MAX_CODE_IMPRESSION} caractères au plus).</p><p><a href="/l">Accueil</a></p>`), 400);
+    let r: ReturnType<typeof svc.resolve>;
+    try {
+      r = svc.resolve(c, clientKey(req), 'IMPRIME');
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 429) return html(reply, lite.page('Trop de vérifications', '<p>Trop de vérifications depuis cet appareil. Réessayez dans quelques minutes.</p><p><a href="/l">Accueil</a></p>'), 429);
+      throw e;
+    }
+    try {
+      return html(reply, await lite.printable(r, base));
+    } catch {
+      return html(reply, lite.page('Impression indisponible', '<p>Version imprimable momentanément indisponible pour ce code.</p><p><a href="/l">Accueil</a></p>'), 422);
+    }
   });
   app.get<{ Querystring: { commune?: string } }>('/l/points', async (req, reply) => {
     const commune = PILOT_COMMUNES.find((c) => c === req.query.commune);
@@ -155,9 +168,16 @@ export function registerPreuvesRoutes(app: FastifyInstance, ctx: AppContext, svc
     if (text.length < 5) return html(reply, lite.reportForm(null, 'Décrivez les faits en quelques mots (5 caractères au moins).'), 400);
     const integ = ctx.ext.integrite as IntegriteService | undefined;
     if (!integ) return html(reply, lite.reportForm(null, 'Service de signalement indisponible.'), 503);
-    // Page légère : pas de contact collecté → signalement anonyme, suivi par code.
-    const r = integ.submit({ category: 'AUTRE', description: text.slice(0, 600), anonymous: true }, 'WEB', 'public');
-    return html(reply, lite.reportForm({ reference: r.reference, trackingCode: r.trackingCode }));
+    // Page légère : pas de contact collecté → signalement anonyme, suivi par code. Même plafond quotidien par adresse
+    // réseau que la ligne de signalement web (anti-saturation).
+    try {
+      integ.admitPublic(clientKey(req));
+      const r = integ.submit({ category: 'AUTRE', description: text.slice(0, 600), anonymous: true }, 'WEB', 'public');
+      return html(reply, lite.reportForm({ reference: r.reference, trackingCode: r.trackingCode }));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 429) return html(reply, lite.reportForm(null, e.message), 429);
+      throw e;
+    }
   });
 }
 

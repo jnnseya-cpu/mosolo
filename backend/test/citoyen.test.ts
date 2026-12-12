@@ -74,7 +74,9 @@ describe('Module 2 et 6 — inscription gratuite par USSD, récapitulatif SMS, e
     expect(s3.json().text).toMatch(/Compte créé/);
     const tp = env.app.ctx.taxpayers.taxpayers.findOne((t) => t.phone === '+243899000111')!;
     expect(tp).toMatchObject({ fullName: 'Kabila Mwamba', verificationLevel: 'N0' });
-    expect(tp.phoneVerifiedAt).toBeDefined();
+    // Durcissement (sécurité) : simulateur sans signature de la passerelle ⇒ numéro NON attesté, téléphone non vérifié
+    // (la vérification avec signature de l'opérateur est couverte par securite-donnees-canaux.test.ts).
+    expect(tp.phoneVerifiedAt).toBeUndefined();
     // Le nom saisi n'apparaît pas dans le journal de session.
     const canaux = env.app.ctx.ext.canaux as { engine: { journal: { all(): { sessionId: string; input: string | null }[] } } };
     expect(canaux.engine.journal.all().filter((j) => j.sessionId === id).map((j) => j.input)).toContain('[nom saisi]');
@@ -82,11 +84,17 @@ describe('Module 2 et 6 — inscription gratuite par USSD, récapitulatif SMS, e
     // Récapitulatif par SMS.
     const sms = env.app.ctx.comms.deliveries.all().filter((d) => d.recipientId === tp.id && d.channel === 'sms');
     expect(sms.length).toBeGreaterThan(0);
-    // Un numéro déjà inscrit ne voit pas l'option et ne peut pas s'inscrire deux fois.
+    // Un numéro déjà inscrit ne peut pas s'inscrire deux fois. Durcissement (sécurité) : le menu est identique pour tous
+    // les numéros (aucun oracle d'existence) ; la réponse finale est neutre et aucun doublon n'est créé.
     const again = await env.req('POST', '/v1/ussd/sessions', undefined, { msisdn: '+243899000111' });
-    expect(again.json().text).not.toMatch(/S’inscrire/);
-    const refused = await env.req('POST', `/v1/ussd/sessions/${again.json().sessionId}/input`, undefined, { input: '10' });
+    expect(again.json().text).toMatch(/S’inscrire/);
+    const avant = env.app.ctx.taxpayers.taxpayers.count();
+    const aid = again.json().sessionId as string;
+    await env.req('POST', `/v1/ussd/sessions/${aid}/input`, undefined, { input: '10' });
+    await env.req('POST', `/v1/ussd/sessions/${aid}/input`, undefined, { input: 'Autre Nom' });
+    const refused = await env.req('POST', `/v1/ussd/sessions/${aid}/input`, undefined, { input: '1' });
     expect(refused.json().text).toMatch(/déjà un compte/);
+    expect(env.app.ctx.taxpayers.taxpayers.count()).toBe(avant);
     // Indicateurs : un enrôlement USSD compté.
     const m2 = (await env.req('GET', '/v1/citoyen/indicateurs', 'u-auditeur')).json().modules[1].indicateurs;
     expect(m2.enrolementsParCanal.parCanal.USSD).toBe(1);
@@ -502,7 +510,11 @@ describe('Module 12 — autorisations de transport : règle publiée, zones, hor
     expect(a.statut).toBe('ACTIVE');
     const card = (await env.req('POST', `/v1/citoyen/transport/autorisations/${a.id}/cartes`, 'u-controleur', { conducteurTaxpayerId: DEMO.tenantTaxpayerId, permisRef: 'PC-123456' })).json();
     expect(card.qr).toMatch(/^MOSOLO-CCD\|CCD-/);
-    const pubv = (await env.req('GET', `/v1/public/transport/cartes/${card.numero}`)).json();
+    // Durcissement (sécurité) : « authentique » seulement avec la signature du QR ; sans signature, aucune donnée.
+    const sansSig = (await env.req('GET', `/v1/public/transport/cartes/${card.numero}`)).json();
+    expect(sansSig.authentique).toBe(false);
+    expect(sansSig.plaqueMasquee).toBeUndefined();
+    const pubv = (await env.req('GET', `/v1/public/transport/cartes/${card.numero}?sig=${card.qr.split('|')[2]}`)).json();
     expect(pubv).toMatchObject({ authentique: true, valide: true });
     expect(JSON.stringify(pubv)).not.toMatch(/PC-123456|Nzuzi/);
     const byQr = (await env.req('POST', '/v1/citoyen/transport/controles', 'u-controleur', { qr: card.qr, commune: 'Kalamu' })).json();

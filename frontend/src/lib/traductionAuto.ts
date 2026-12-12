@@ -11,6 +11,42 @@ type Cible = { node: Text; original: string; applique: string } | { el: Element;
 const ATTRS = ['placeholder', 'title', 'aria-label'] as const;
 const EXCLUS = new Set(['SCRIPT', 'STYLE', 'TEXTAREA', 'INPUT', 'CODE', 'PRE', 'NOSCRIPT']);
 const CLE_CACHE = 'mosolo.traduction.';
+/** Dernière liste « Mes preuves » conservée pour un contrôle sans réseau (préfixe des clés, une par utilisateur). */
+export const CLE_CACHE_PREUVES = 'mosolo.mesPreuves';
+/** Session réelle (même clé que `lib/api.ts`) : présente dans le stockage de l'onglet ⇔ appareil déclaré partagé. */
+const CLE_SESSION = 'mosolo.session';
+
+/**
+ * Appareil partagé (case « appareil partagé » cochée à la connexion) : la session vit alors dans le stockage de l'onglet
+ * (sessionStorage), jamais dans le stockage durable.
+ */
+export function appareilPartage(): boolean {
+  try { return typeof sessionStorage !== 'undefined' && !!sessionStorage.getItem(CLE_SESSION); } catch { return false; }
+}
+
+/**
+ * Stockage des données d'écran (textes traduits, preuves hors ligne) : stockage de l'onglet (effacé à la fermeture) sur
+ * un appareil partagé, stockage durable sinon ; null si aucun stockage n'est disponible.
+ */
+export function stockageEcran(): Storage | null {
+  try {
+    if (appareilPartage()) return sessionStorage;
+    return typeof localStorage === 'undefined' ? null : localStorage;
+  } catch { return null; }
+}
+
+/** Purge, à la déconnexion, des données d'écran conservées sur l'appareil (traductions, preuves), dans les deux stockages. */
+export function purgerDonneesEcran(): void {
+  for (const nom of ['localStorage', 'sessionStorage'] as const) {
+    try {
+      const s = (globalThis as unknown as Record<string, Storage | undefined>)[nom];
+      if (!s) continue;
+      const cles: string[] = [];
+      for (let i = 0; i < s.length; i++) { const k = s.key(i); if (k && (k.startsWith(CLE_CACHE) || k.startsWith(CLE_CACHE_PREUVES))) cles.push(k); }
+      for (const k of cles) s.removeItem(k);
+    } catch { /* stockage indisponible : rien à purger */ }
+  }
+}
 
 /** Texte à traduire : au moins deux lettres minuscules (pas un code, un nombre, une plaque, un montant seul). */
 const traduisible = (t: string) => /[a-zà-ÿ]{2}/.test(t) && t.trim().length > 1;
@@ -35,7 +71,7 @@ export class TraducteurEcran {
   onErreur?: (message: string) => void;
 
   constructor(private readonly langue: string, private readonly racine: HTMLElement = document.body) {
-    try { this.cache = JSON.parse(localStorage.getItem(CLE_CACHE + langue) ?? '{}') as Record<string, string>; } catch { this.cache = {}; }
+    try { this.cache = JSON.parse(stockageEcran()?.getItem(CLE_CACHE + langue) ?? '{}') as Record<string, string>; } catch { this.cache = {}; }
   }
 
   demarrer(): void {
@@ -103,7 +139,8 @@ export class TraducteurEcran {
         const r = await api<{ traductions: string[] }>('/v1/traduction', { method: 'POST', body: { langue: this.langue, textes: lot } });
         lot.forEach((t, k) => { this.cache[t] = r.traductions[k] ?? t; });
       }
-      try { localStorage.setItem(CLE_CACHE + this.langue, JSON.stringify(this.cache)); } catch { /* stockage plein : sans effet */ }
+      // Appareil partagé : stockage de l'onglet seulement (effacé à la fermeture), jamais le stockage durable.
+      try { stockageEcran()?.setItem(CLE_CACHE + this.langue, JSON.stringify(this.cache)); } catch { /* stockage plein : sans effet */ }
       if (!this.actif) return;
       this.observer?.disconnect();
       for (const c of a) {

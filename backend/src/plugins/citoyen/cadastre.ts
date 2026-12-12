@@ -342,11 +342,15 @@ export class CadastreService {
         const membres = this.membresCouche(c.code);
         const restreinte = c.sensible && !sens;
         const total = membres.length;
+        const parCommune = COMMUNES.map((k) => ({ commune: k, total: membres.filter((m) => m.commune === k).length })).filter((x) => x.total > 0)
+          .map((x) => ({ ...x, total: agent || x.total >= SEUIL_AGREGATION ? x.total : null }));
+        // Vue publique : si une commune est masquée, le total est masqué aussi (sinon « total − communes publiées »
+        // révélerait la cellule masquée par soustraction).
+        const celluleMasquee = !agent && parCommune.some((x) => x.total === null);
         return {
           code: c.code, libelle: c.libelle, sensible: c.sensible, restreinte,
-          total: restreinte ? null : (!agent && total > 0 && total < SEUIL_AGREGATION ? null : total),
-          parCommune: restreinte ? null : COMMUNES.map((k) => ({ commune: k, total: membres.filter((m) => m.commune === k).length })).filter((x) => x.total > 0)
-            .map((x) => ({ ...x, total: agent || x.total >= SEUIL_AGREGATION ? x.total : null })),
+          total: restreinte ? null : (!agent && ((total > 0 && total < SEUIL_AGREGATION) || celluleMasquee) ? null : total),
+          parCommune: restreinte ? null : parCommune,
           elements: agent && !restreinte ? membres.filter((m) => m.lat !== 0 && evaluate(user!, 'citoyen:cadastre.read', { communes: [m.commune] })).slice(0, 2000) : [],
         };
       }),

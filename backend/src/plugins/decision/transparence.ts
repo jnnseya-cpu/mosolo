@@ -3,7 +3,9 @@
  * (tableau signé, test anti-ré-identification, réalisations financées) :
  *  - PARTS DE RÉPARTITION par catégorie de bénéficiaire (§ 37A.6) : clé du § 37A appliquée aux recettes RAPPROCHÉES du
  *    trimestre, agrégats seulement ; mode SIMULATION tant que la clé n'est pas active (acte requis) ;
- *    publiée seulement si le trimestre a au moins MIN_CONTRIBUTORS contributeurs (anti-ré-identification) ;
+ *    publiée seulement si le trimestre a au moins MIN_CONTRIBUTORS contributeurs (anti-ré-identification) — seuil
+ *    appliqué PAR DEVISE (une devise sous le seuil est masquée) ; trimestres CLOS seulement (jamais le trimestre en
+ *    cours ni un trimestre futur : un trimestre ouvert permettrait de suivre un paiement isolé jour après jour) ;
  *  - INDICATEURS : consultations publiques (compteur agrégé par jour, sans adresse ni identifiant) ; publications à
  *    temps (première version publiée au plus tard N jours après la fin du trimestre — N PAR DÉFAUT, à confirmer).
  */
@@ -11,7 +13,7 @@ import { Money, type CurrencyCode, type MoneyJSON } from '@mosolo/shared';
 import type { AppContext } from '../../context.js';
 import type { User } from '../../core/auth.js';
 import { kinshasaDay } from '../../core/clock.js';
-import { badRequest } from '../../core/errors.js';
+import { badRequest, conflict } from '../../core/errors.js';
 import { authorize } from '../../core/policy.js';
 import { isReconciled, periodRange, quarterOf } from '../pilotage/ladder.js';
 import { allocate, DEFAULT_SLICES, type SliceDef } from '../pilotage/repartition/model.js';
@@ -39,29 +41,40 @@ export class TransparenceService {
     if (!/^\d{4}-[TQ][1-4]$/.test(period)) throw badRequest('INVALID_PERIOD', 'Trimestre AAAA-Tn attendu.');
     const norm = period.replace('-Q', '-T');
     const range = periodRange(norm);
+    const today = kinshasaDay(this.ctx.clock.now().toISOString());
+    if (range.to >= today) {
+      throw conflict('PERIOD_NOT_CLOSED', `Trimestre ${norm} non clos : seules les parts des trimestres échus sont publiées.`, { closedAfter: range.to });
+    }
     const rep = this.ctx.ext.repartition as Repartition | undefined;
     const key = rep?.key();
     const slices = key?.slices ?? DEFAULT_SLICES;
     const mode = key?.status === 'ACTIVE' ? 'CLE_ACTIVE' : 'SIMULATION';
     const base = new Map<CurrencyCode, Money>();
     const contributors = new Set<string>();
+    // Contributeurs distincts PAR DEVISE : le seuil anti-ré-identification s'applique à chaque devise publiée.
+    const byCurrency = new Map<CurrencyCode, Set<string>>();
     for (const o of this.pil().facts().orders) {
       if (!isReconciled(o)) continue;
       const d = kinshasaDay(o.reconciledAt!);
       if (d < range.from || d > range.to) continue;
       contributors.add(o.taxpayerId);
+      const set = byCurrency.get(o.amount.currency) ?? new Set<string>();
+      set.add(o.taxpayerId);
+      byCurrency.set(o.amount.currency, set);
       base.set(o.amount.currency, (base.get(o.amount.currency) ?? Money.zero(o.amount.currency)).add(Money.fromJSON(o.amount)));
     }
-    const suppressed = contributors.size < MIN_CONTRIBUTORS;
+    const suppressedCurrencies = [...byCurrency.entries()].filter(([, set]) => set.size < MIN_CONTRIBUTORS).map(([c]) => c).sort();
+    const published = [...base.entries()].filter(([c]) => !suppressedCurrencies.includes(c)).map(([, m]) => m);
+    const suppressed = contributors.size < MIN_CONTRIBUTORS || published.length === 0;
     return {
       period: norm, mode, keyVersion: key?.version ?? null,
       notice: mode === 'CLE_ACTIVE' ? 'Parts calculées sur les recettes rapprochées avec la clé de répartition en vigueur (§ 37A.6).' : 'Simulation : clé de répartition non encore active (acte juridique requis) ; pourcentages par défaut à confirmer par le maître d’ouvrage.',
-      suppressed, threshold: MIN_CONTRIBUTORS,
+      suppressed, threshold: MIN_CONTRIBUTORS, suppressedCurrencies,
       byCategory: suppressed ? [] : slices.map((s) => ({
         code: s.code, label: s.label, pct: s.pct,
-        amounts: [...base.values()].map((m) => (allocate(m, slices).find((p) => p.slice === s.code)?.amount ?? Money.zero(m.currency)).toJSON()) as MoneyJSON[],
+        amounts: published.map((m) => (allocate(m, slices).find((p) => p.slice === s.code)?.amount ?? Money.zero(m.currency)).toJSON()) as MoneyJSON[],
       })),
-      method: 'Assiette : recettes rapprochées du trimestre (niveau 9). Aucune donnée individuelle ; trimestre masqué sous le seuil de contributeurs.',
+      method: 'Assiette : recettes rapprochées du trimestre (niveau 9). Aucune donnée individuelle ; trimestre (ou devise) masqué sous le seuil de contributeurs ; trimestres clos seulement.',
     };
   }
 

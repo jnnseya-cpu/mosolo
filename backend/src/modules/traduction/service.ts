@@ -16,6 +16,14 @@ export type Traducteur = (textes: string[], cible: LangueTraduite) => Promise<st
 const API = 'https://translation.googleapis.com/language/translate/v2';
 const METADATA = 'http://metadata.google.internal/computeMetadata/v1';
 const MAX_CACHE = 60_000;
+/**
+ * Budget quotidien de caractères NON encore traduits PAR ADRESSE réseau, en plus du budget global : un seul poste ne peut
+ * pas épuiser le budget de toute la plateforme. MOSOLO_TRADUCTION_PLAFOND_IP_JOUR — par défaut 50 000, à confirmer par le
+ * maître d'ouvrage.
+ */
+export const PLAFOND_IP_JOUR_DEFAUT = 50_000;
+/** Nombre maximal d'adresses suivies par jour (mémoire bornée) : au-delà, les plus anciennes sont oubliées. */
+const MAX_CLIENTS_SUIVIS = 20_000;
 
 /** Jeton du compte de service Cloud Run (serveur de métadonnées), mis en cache jusqu'à son expiration. */
 function jetonMetadonnees(): () => Promise<{ token: string; projet: string | null }> {
@@ -89,6 +97,8 @@ export function diagnostiquer(erreur: string | null): { cause: string; remede: s
 export class TraductionService {
   private readonly cache = new Map<string, string>();
   private derniereErreur: string | null = null;
+  /** Nombre d'adresses suivies aujourd'hui (contrôle de la mémoire bornée). */
+  get clientsSuivis(): number { return this.parClient.size; }
 
   constructor(private readonly traducteur: Traducteur | null) {}
 
@@ -108,16 +118,23 @@ export class TraductionService {
    * français (aucune erreur). MOSOLO_TRADUCTION_PLAFOND_JOUR — par défaut 2 000 000, à confirmer par le maître d'ouvrage.
    */
   private budget = { jour: '', caracteres: 0 };
+  /** Caractères consommés par adresse le jour courant (remis à zéro chaque jour, mémoire bornée). */
+  private parClient = new Map<string, number>();
+  plafondClientJour(): number {
+    const v = Number(process.env.MOSOLO_TRADUCTION_PLAFOND_IP_JOUR);
+    return Number.isInteger(v) && v >= 0 ? v : PLAFOND_IP_JOUR_DEFAUT;
+  }
   plafondJour(): number {
     const v = Number(process.env.MOSOLO_TRADUCTION_PLAFOND_JOUR);
     return Number.isInteger(v) && v >= 0 ? v : 2_000_000;
   }
 
-  async traduire(textes: string[], cible: LangueTraduite): Promise<string[]> {
+  async traduire(textes: string[], cible: LangueTraduite, client?: string): Promise<string[]> {
     if (!this.traducteur) throw new Error('INDISPONIBLE');
     const jour = new Date().toISOString().slice(0, 10);
-    if (this.budget.jour !== jour) this.budget = { jour, caracteres: 0 };
-    const restant = this.plafondJour() - this.budget.caracteres;
+    if (this.budget.jour !== jour) { this.budget = { jour, caracteres: 0 }; this.parClient = new Map(); }
+    const dejaClient = client ? (this.parClient.get(client) ?? 0) : 0;
+    const restant = Math.min(this.plafondJour() - this.budget.caracteres, client ? this.plafondClientJour() - dejaClient : Number.POSITIVE_INFINITY);
     const manquants: string[] = [];
     let n = 0;
     for (const t of new Set(textes.filter((x) => !this.cache.has(`${cible}|${x}`)))) {
@@ -125,6 +142,13 @@ export class TraductionService {
       manquants.push(t); n += t.length;
     }
     this.budget.caracteres += n;
+    if (client && n > 0) {
+      this.parClient.delete(client); // réinsertion : l'ordre d'insertion sert d'ordre d'ancienneté
+      this.parClient.set(client, dejaClient + n);
+      if (this.parClient.size > MAX_CLIENTS_SUIVIS) {
+        for (const k of [...this.parClient.keys()].slice(0, this.parClient.size - MAX_CLIENTS_SUIVIS)) this.parClient.delete(k);
+      }
+    }
     for (let i = 0; i < manquants.length; i += 100) {
       const lot = manquants.slice(i, i + 100);
       try {

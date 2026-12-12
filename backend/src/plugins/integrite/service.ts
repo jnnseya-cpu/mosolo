@@ -6,7 +6,8 @@ import { Money, ROLES, type CurrencyCode, type RoleCode } from '@mosolo/shared';
 import type { AppContext } from '../../context.js';
 import type { Principal } from '../../core/auth.js';
 import { sha256Hex } from '../../core/crypto.js';
-import { badRequest, conflict, forbidden, notFound, unprocessable } from '../../core/errors.js';
+import { ApiError, badRequest, conflict, forbidden, notFound, unprocessable } from '../../core/errors.js';
+import { kinshasaDay } from '../../core/clock.js';
 import { authorize, assertDistinctPerson, evaluate } from '../../core/policy.js';
 import { InMemoryRepository } from '../../core/repository.js';
 import type { Recipient } from '../../modules/communications/service.js';
@@ -116,6 +117,15 @@ function isInternalRole(r: RoleCode): boolean {
 /* Service                                                             */
 /* ------------------------------------------------------------------ */
 
+/** Signalements publics par adresse réseau et par jour — par défaut, à confirmer par le maître d'ouvrage. */
+export const PLAFOND_SIGNALEMENTS_IP_JOUR = 10;
+/** Signalements publics visant une même cible (agent, quittance, point…) par jour — par défaut, à confirmer. */
+export const PLAFOND_SIGNALEMENTS_CIBLE_JOUR = 20;
+/** Regroupement des notifications des enquêteurs : une par cible et par heure au plus — par défaut, à confirmer. */
+export const REGROUPEMENT_NOTIFICATION_MS = 60 * 60_000;
+/** Nombre maximal de clés suivies par compteur (mémoire bornée). */
+const MAX_CLES_SUIVIES = 20_000;
+
 export class IntegriteService {
   readonly kit: Kit;
   readonly reports = new InMemoryRepository<Report>();
@@ -135,6 +145,46 @@ export class IntegriteService {
 
   constructor(readonly ctx: AppContext) {
     this.kit = new Kit(ctx);
+  }
+
+  /* ---------------- Anti-saturation de la ligne publique (sécurité, 12/12/2026) ---------------- */
+
+  /** Compteurs du jour (Kinshasa) : par adresse réseau et par cible désignée ; remis à zéro chaque jour, mémoire bornée. */
+  private quotas = { jour: '', ip: new Map<string, number>(), cible: new Map<string, number>() };
+  /** Dernière notification des enquêteurs par cible (regroupement : une notification par cible et par heure au plus). */
+  private readonly derniereNotification = new Map<string, number>();
+
+  private quotasDuJour() {
+    const jour = kinshasaDay(this.now);
+    if (this.quotas.jour !== jour) {
+      this.quotas = { jour, ip: new Map(), cible: new Map() };
+      // Purge des regroupements échus (mémoire bornée).
+      const limite = Date.parse(this.now) - REGROUPEMENT_NOTIFICATION_MS;
+      for (const [k, t] of this.derniereNotification) if (t < limite) this.derniereNotification.delete(k);
+    }
+    return this.quotas;
+  }
+
+  private static incrementer(m: Map<string, number>, k: string): void {
+    m.set(k, (m.get(k) ?? 0) + 1);
+    if (m.size > MAX_CLES_SUIVIES) { const premiere = m.keys().next().value; if (premiere !== undefined) m.delete(premiere); }
+  }
+
+  /**
+   * Plafond quotidien de signalements publics par adresse réseau (web, page légère). Au-delà : 429, la personne peut
+   * encore utiliser le numéro gratuit ou le guichet. PLAFOND_SIGNALEMENTS_IP_JOUR — par défaut, à confirmer.
+   */
+  admitPublic(clientKey: string): void {
+    const q = this.quotasDuJour();
+    if ((q.ip.get(clientKey) ?? 0) >= PLAFOND_SIGNALEMENTS_IP_JOUR) {
+      throw new ApiError(429, 'SIGNALEMENTS_TROP_NOMBREUX', 'Trop de signalements depuis ce poste aujourd’hui : réessayez demain, ou utilisez le numéro gratuit ou le guichet MOSOLO.', { retryAfter: 3600 });
+    }
+    IntegriteService.incrementer(q.ip, clientKey);
+  }
+
+  private static cleCible(input: ReportInput): string | null {
+    const ref = input.target?.reference?.trim().toUpperCase().replace(/\s+/g, '');
+    return input.target && ref ? `${input.target.kind}:${ref}` : null;
   }
 
   private get now(): string {
@@ -161,6 +211,16 @@ export class IntegriteService {
   submit(input: ReportInput, channel: ReportChannel, recordedBy: Principal | 'public', fixedCode?: string) {
     if (!input.anonymous && !input.contact?.phone && !input.contact?.email) {
       throw unprocessable('CONTACT_REQUIRED', 'Sans anonymat, indiquez un téléphone ou une adresse électronique pour recevoir les retours ; sinon, choisissez l’anonymat et conservez votre code de suivi.');
+    }
+    // Plafond quotidien par cible désignée (signalements publics) : une même personne ou un même objet ne peut pas être
+    // visé par un flot de signalements. PLAFOND_SIGNALEMENTS_CIBLE_JOUR — par défaut, à confirmer.
+    const cible = IntegriteService.cleCible(input);
+    if (recordedBy === 'public' && cible) {
+      const q = this.quotasDuJour();
+      if ((q.cible.get(cible) ?? 0) >= PLAFOND_SIGNALEMENTS_CIBLE_JOUR) {
+        throw new ApiError(429, 'CIBLE_TROP_SIGNALEE', 'Cette cible a déjà fait l’objet de nombreux signalements aujourd’hui : ils sont en cours de traitement. Réessayez demain, ou utilisez le numéro gratuit ou le guichet MOSOLO.', { retryAfter: 3600 });
+      }
+      IntegriteService.incrementer(q.cible, cible);
     }
     const now = this.now;
     const id = this.kit.ids.next('SIG');
@@ -203,11 +263,29 @@ export class IntegriteService {
     const rr = this.reporterRecipient(report);
     if (rr) this.ctx.comms.publish('whistleblower.report.received', [rr], { reference: report.reference }, { entity: 'AUDIT' });
     const inv = this.investigators();
+    // Regroupement : au plus une notification des enquêteurs par cible et par heure ; les signalements suivants restent
+    // dans la file de qualification (rien n'est perdu), sans nouvel envoi. Appliqué aux formulaires publics anonymes
+    // (web, page légère) : les canaux signés par l'opérateur (SMS, SVI) et les saisies par un agent restent notifiés.
+    if (cible && channel === 'WEB' && recordedBy === 'public') {
+      const t = Date.parse(now);
+      const derniere = this.derniereNotification.get(cible);
+      if (derniere !== undefined && t - derniere < REGROUPEMENT_NOTIFICATION_MS) {
+        this.kit.audit(recordedBy, 'integrite.report.notification_grouped', 'report', id, { windowMinutes: REGROUPEMENT_NOTIFICATION_MS / 60_000 });
+        return this.submitted(report, code);
+      }
+      this.derniereNotification.set(cible, t);
+      if (this.derniereNotification.size > MAX_CLES_SUIVIES) { const premiere = this.derniereNotification.keys().next().value; if (premiere !== undefined) this.derniereNotification.delete(premiere); }
+    }
     if (['DEMANDE_ESPECES', 'PRELEVEMENT_WEWA', 'SOUS_TRAITANT_ENCAISSE'].includes(report.category)) {
       this.ctx.comms.publish('fraud.cash_request_reported', inv, { reference: report.reference }, { entity: 'AUDIT' });
     } else if (report.category === 'FAUX_AGENT') {
       this.ctx.comms.publish('fraud.fake_agent_reported', inv, { reference: report.reference, lieu: report.commune ?? report.place ?? 'lieu non précisé' }, { entity: 'AUDIT' });
     }
+    return this.submitted(report, code);
+  }
+
+  /** Réponse au signalant (code de suivi affiché une seule fois). */
+  private submitted(report: Report, code: string) {
     return {
       reference: report.reference,
       trackingCode: code,

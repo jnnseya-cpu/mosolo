@@ -119,6 +119,6 @@ export const tendancesPlugin = definePlugin<TendancesService>({
     app.post('/v1/tendances/travaux', async (req) => ({ items: svc.traiterTravaux(requireUser(req)) }));
     // Public : page propre (révision active seulement) et mesure agrégée (aucun identifiant de visiteur).
     app.get<{ Params: { slug: string } }>('/v1/public/tendances/pages/:slug', async (req) => svc.pagePublique(req.params.slug));
-    app.post<{ Params: { slug: string } }>('/v1/public/tendances/pages/:slug/evenements', async (req, reply) => { const b = parse(evenementSchema, req.body); return reply.code(202).send(svc.evenementPublic(req.params.slug, b.evenement, b.revision)); });
+    app.post<{ Params: { slug: string } }>('/v1/public/tendances/pages/:slug/evenements', async (req, reply) => { const b = parse(evenementSchema, req.body); return reply.code(202).send(svc.evenementPublic(req.params.slug, b.evenement, b.revision, `ip:${req.ip || 'inconnu'}`)); });
   },
 });

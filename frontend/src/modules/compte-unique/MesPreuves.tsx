@@ -10,6 +10,7 @@ import type { MoneyJSON } from '@mosolo/shared';
 import { useApp } from '../../context';
 import { useApi } from '../../hooks/useApi';
 import { api } from '../../lib/api';
+import { CLE_CACHE_PREUVES, stockageEcran } from '../../lib/traductionAuto';
 import { PageHead } from '../../components/Shell';
 import { Icon } from '../../components/Icon';
 import { QrCode } from '../../components/QrCode';
@@ -28,7 +29,7 @@ const FAMILLE: Record<Preuve['famille'], string> = {
   STATIONNEMENT: 'Stationnement', TITRE: 'Titre ou pass', AUTORISATION: 'Autorisation', QUITUS: 'Quitus fiscal',
   PUBLICITE: 'Publicité', CONDUCTEUR: 'Conducteur', QUITTANCE: 'Quittance',
 };
-const CLE_CACHE = 'mosolo.mesPreuves';
+const CLE_CACHE = CLE_CACHE_PREUVES;
 
 /** Adresse de vérification publique d'un code (ce que l'agent ouvre en scannant). */
 const urlPreuve = (code: string) => `${window.location.origin}/preuve/${encodeURIComponent(code)}`;
@@ -40,11 +41,13 @@ export default function MesPreuves() {
   const [plein, setPlein] = useState<Preuve | null>(null);
   const [famille, setFamille] = useState<Preuve['famille'] | 'TOUTES'>('TOUTES');
 
-  // Dernière liste connue : conservée sur l'appareil pour un contrôle sans réseau (jamais la référence).
+  // Dernière liste connue : conservée sur l'appareil pour un contrôle sans réseau (jamais la référence). Appareil
+  // partagé : stockage de l'onglet seulement (effacé à la fermeture) ; purgée à la déconnexion.
   useEffect(() => {
     try {
-      if (q.data) localStorage.setItem(`${CLE_CACHE}.${user?.id}`, JSON.stringify(q.data));
-      else if (q.error && !cache) { const raw = localStorage.getItem(`${CLE_CACHE}.${user?.id}`); if (raw) setCache(JSON.parse(raw) as MesPreuvesData); }
+      const st = stockageEcran();
+      if (q.data) st?.setItem(`${CLE_CACHE}.${user?.id}`, JSON.stringify(q.data));
+      else if (q.error && !cache) { const raw = st?.getItem(`${CLE_CACHE}.${user?.id}`); if (raw) setCache(JSON.parse(raw) as MesPreuvesData); }
     } catch { /* stockage indisponible : sans effet */ }
   }, [q.data, q.error, user?.id, cache]);
 

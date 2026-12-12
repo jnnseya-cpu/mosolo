@@ -3,7 +3,7 @@ import { assistOrderSchema } from './assisted.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { AppContext } from '../../context.js';
-import { requireUser } from '../../core/auth.js';
+import { isDemoMode, requireUser } from '../../core/auth.js';
 import { ApiError } from '../../core/errors.js';
 import { IdempotencyStore } from '../../core/idempotency.js';
 import { header, isoDateString, moneySchema, parse } from '../../core/http.js';
@@ -11,6 +11,7 @@ import { authorize } from '../../core/policy.js';
 import { formatCardNumber } from './cards.js';
 import { PICTOGRAMS, POINT_TYPES } from './model.js';
 import type { CanauxService } from './service.js';
+import { gatewayGuard } from '../preuves/routes.js';
 
 const startSchema = z.object({ msisdn: z.string().regex(/^\+?\d{9,15}$/, 'numéro appelant attendu'), lang: z.string().max(5).optional() }).strict();
 const inputSchema = z.object({ input: z.string().max(40) }).strict();
@@ -50,10 +51,18 @@ function clientKey(req: FastifyRequest): string {
 
 export function registerCanauxRoutes(app: FastifyInstance, ctx: AppContext, svc: CanauxService): void {
   // ---------- USSD et SVI (passerelle opérateur ; ici en mode simulateur) ----------
-  for (const [channel, base] of [['USSD', '/v1/ussd/sessions'], ['SVI', '/v1/ivr/sessions']] as const) {
+  // Ouverture de session : le numéro appelant n'est cru que s'il est attesté par la passerelle de l'opérateur
+  // (HMAC-SHA256 du corps brut, en-tête x-mosolo-signature, secret USSD_GATEWAY_SECRET / SVI_GATEWAY_SECRET).
+  // Hors démonstration, sans secret configuré : refus 503. En démonstration sans secret : simulateur (numéro non attesté).
+  for (const [channel, base, secretName] of [['USSD', '/v1/ussd/sessions', 'USSD_GATEWAY_SECRET'], ['SVI', '/v1/ivr/sessions', 'SVI_GATEWAY_SECRET']] as const) {
     app.post(base, async (req, reply) => {
+      const secret = ctx.integrations.value(secretName);
+      if (!secret && !isDemoMode()) {
+        throw new ApiError(503, 'GATEWAY_NOT_CONFIGURED', `Passerelle ${channel} non configurée : secret de signature absent (${secretName}).`);
+      }
+      const g = gatewayGuard(req, secret, 'x-mosolo-signature');
       const body = parse(startSchema, req.body);
-      return reply.code(201).send(svc.engine.start(channel, body.msisdn, body.lang));
+      return reply.code(201).send({ ...svc.engine.start(channel, body.msisdn, body.lang, !g.simulated), simulated: g.simulated });
     });
     app.post<{ Params: { id: string } }>(`${base}/:id/input`, async (req) => {
       const body = parse(inputSchema, req.body);

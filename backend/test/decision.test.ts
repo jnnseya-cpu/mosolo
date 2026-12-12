@@ -266,7 +266,11 @@ describe('Module 47 — prévision de trésorerie hebdomadaire', () => {
 describe('Module 54 — transparence publique (compléments)', () => {
   it('parts de répartition publiques par catégorie de bénéficiaire (agrégats, simulation sans acte) ; consultations et publications à temps', async () => {
     const { req, clock, ctx } = await full();
-    const sh = await req('GET', '/v1/public/transparence/repartition/2026-T3');
+    // Durcissement (sécurité) : trimestre en cours (2026-T3 au 26/09/2026) refusé ; seuls les trimestres clos sont publiés.
+    const ouvert = await req('GET', '/v1/public/transparence/repartition/2026-T3');
+    expect(ouvert.statusCode).toBe(409);
+    expect(ouvert.json().code).toBe('PERIOD_NOT_CLOSED');
+    const sh = await req('GET', '/v1/public/transparence/repartition/2026-T2');
     expect(sh.statusCode).toBe(200);
     expect(sh.json().mode).toBe('SIMULATION');
     expect(sh.json().threshold).toBe(5);

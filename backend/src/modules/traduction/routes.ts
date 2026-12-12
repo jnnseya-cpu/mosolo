@@ -26,7 +26,7 @@ export function registerTraductionRoutes(app: FastifyInstance, svc: TraductionSe
     else if (++d.n > 120) throw new ApiError(429, 'TROP_DE_DEMANDES', 'Trop de demandes de traduction : réessayez dans une minute.');
     if (!svc.disponible) throw new ApiError(503, 'TRADUCTION_INDISPONIBLE', 'Traduction automatique non configurée : l’interface reste en français.');
     try {
-      return { langue: body.langue, traductions: await svc.traduire(body.textes, body.langue), mention: 'Traduction automatique — la version française fait foi.' };
+      return { langue: body.langue, traductions: await svc.traduire(body.textes, body.langue, `ip:${ip}`), mention: 'Traduction automatique — la version française fait foi.' };
     } catch {
       throw new ApiError(502, 'TRADUCTION_ECHEC', 'Service de traduction momentanément indisponible : l’interface reste en français.');
     }

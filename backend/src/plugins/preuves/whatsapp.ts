@@ -83,9 +83,14 @@ export class WhatsAppAssistant {
 
   constructor(private readonly ctx: AppContext, private readonly preuves: PreuvesService) {}
 
+  /**
+   * Compte dont le téléphone est EXACTEMENT le numéro de l'expéditeur, après normalisation E.164 des deux côtés
+   * (jamais une simple correspondance des derniers chiffres : un expéditeur à 8 ou 9 chiffres ne doit désigner personne).
+   */
   private taxpayerByPhone(msisdn: string) {
-    const digits = msisdn.replace(/\D/g, '');
-    return this.ctx.taxpayers.taxpayers.findOne((t) => !!t.phone && t.phone.replace(/\D/g, '').endsWith(digits.slice(-9)));
+    const e164 = normaliserE164(msisdn);
+    if (!e164) return undefined;
+    return this.ctx.taxpayers.taxpayers.findOne((t) => !!t.phone && normaliserE164(t.phone) === e164);
   }
 
   private audit(c: WaConversation, action: string, details: Record<string, unknown> = {}) {
@@ -190,4 +195,16 @@ export class WhatsAppAssistant {
 /** Un message WhatsApp MOSOLO ne contient jamais de lien (anti-hameçonnage, ARB-64). */
 export function stripLinks(s: string): string {
   return s.replace(/https?:\/\/\S+/gi, '[lien retiré]').replace(/\bwww\.\S+/gi, '[lien retiré]');
+}
+
+/**
+ * Normalisation E.164 (chiffres seuls, sans « + ») : préfixe international « 00 » retiré ; numéro national congolais
+ * « 0XXXXXXXXX » complété par l'indicatif 243. Un numéro de moins de 11 ou de plus de 15 chiffres n'est pas un
+ * numéro international complet : null.
+ */
+export function normaliserE164(raw: string): string | null {
+  let d = raw.replace(/\D/g, '');
+  if (d.startsWith('00')) d = d.slice(2);
+  if (d.length === 10 && d.startsWith('0')) d = `243${d.slice(1)}`;
+  return d.length >= 11 && d.length <= 15 ? d : null;
 }
