@@ -91,8 +91,10 @@ const MARQUE_DEMO = /^(demo[-_]|ctype-demo-)/i;
 export function lignesDemonstration(rows: readonly SnapshotRow[]): SnapshotRow[] {
   return rows.filter((r) => {
     if (r.repo === AUDIT_REPO) return false;
-    const doc = (r.doc ?? {}) as { code?: unknown; label?: unknown };
-    return MARQUE_DEMO.test(r.id) || (typeof doc.code === 'string' && MARQUE_DEMO.test(doc.code)) || (typeof doc.label === 'string' && /^D[ÉE]MONSTRATION\b/i.test(doc.label));
+    const doc = (r.doc ?? {}) as { code?: unknown; label?: unknown; demo?: unknown };
+    // Audit de sécurité du 12/12/2026 : les lignes portant `"demo": true` (identifiants de démonstration au mot de passe
+    // public et aux secrets TOTP connus de tous) sont elles aussi des lignes de démonstration.
+    return MARQUE_DEMO.test(r.id) || (typeof doc.code === 'string' && MARQUE_DEMO.test(doc.code)) || (typeof doc.label === 'string' && /^D[ÉE]MONSTRATION\b/i.test(doc.label)) || doc.demo === true;
   });
 }
 

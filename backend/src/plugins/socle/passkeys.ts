@@ -13,7 +13,7 @@
  * Configuration : MOSOLO_WEBAUTHN_RP_ID (défaut localhost), MOSOLO_WEBAUTHN_ORIGINS (origines admises, séparées par
  * des virgules ; démonstration : origine de la requête si son hôte est l'identifiant de partie de confiance).
  */
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import {
   generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse,
   type AuthenticationResponseJSON, type RegistrationResponseJSON,
@@ -76,7 +76,24 @@ export class PasskeyService {
   readonly passkeys = new InMemoryRepository<PasskeyCredential>();
   readonly webauthnChallenges = new InMemoryRepository<WebAuthnChallenge>();
 
-  constructor(private readonly ctx: AppContext, readonly config: WebAuthnConfig) {}
+  /**
+   * Clé des identifiants LEURRES (audit du 12/12/2026) : dérivée d'un secret stable du serveur quand il est fourni
+   * (clé de signature des jetons), sinon aléatoire par processus. Jamais exposée.
+   */
+  private readonly decoyKey: Buffer;
+
+  constructor(private readonly ctx: AppContext, readonly config: WebAuthnConfig, decoySecret?: string) {
+    this.decoyKey = decoySecret ? createHmac('sha256', 'mosolo-passkey-leurre/1').update(decoySecret).digest() : randomBytes(32);
+  }
+
+  /**
+   * Identifiant de clé LEURRE, déterministe pour un identifiant donné : un compte inconnu, ou sans clé, reçoit des
+   * options de la même forme qu'un compte muni d'une clé (aucune énumération des comptes ni des clés).
+   */
+  private decoyCredentials(login: string): { id: string; transports: string[] }[] {
+    const h = createHmac('sha256', this.decoyKey).update(`connexion:${login}`).digest();
+    return [{ id: b64u(h.subarray(0, 16)), transports: ['hybrid', 'internal'] }];
+  }
 
   private now(): Date {
     return this.ctx.clock.now();
@@ -119,6 +136,16 @@ export class PasskeyService {
     return c;
   }
 
+  /**
+   * Défi d'enregistrement encore valable pour cet utilisateur ? Contrôle SANS consommation, mêmes refus que
+   * `consume` (401) : un défi déjà utilisé ou inconnu reste refusé comme tel avant les autres contrôles de la session.
+   */
+  assertPendingRegistration(id: string, userId: string): void {
+    const c = this.webauthnChallenges.get(id);
+    if (!c || c.purpose !== 'ENREGISTREMENT' || c.userId !== userId) throw unauthorized('PASSKEY_CHALLENGE_INVALID', 'Défi de clé d’accès inconnu : recommencez.');
+    if (c.status !== 'EN_ATTENTE') throw unauthorized('PASSKEY_CHALLENGE_INVALID', 'Défi de clé d’accès déjà utilisé : recommencez.');
+  }
+
   async registrationOptions(user: User) {
     const options = await generateRegistrationOptions({
       rpName: this.config.rpName, rpID: this.config.rpId, userName: user.id, userDisplayName: user.name,
@@ -158,7 +185,9 @@ export class PasskeyService {
 
   async authenticationOptions(login?: string) {
     const user = login ? this.ctx.users.get(login) : undefined;
-    const allow = user ? this.active(user.id).map((p) => ({ id: p.id, transports: p.transports })) : [];
+    const real = user ? this.active(user.id).map((p) => ({ id: p.id, transports: p.transports })) : [];
+    // Identifiant fourni mais inconnu ou sans clé : leurre de même forme (audit du 12/12/2026, anti-énumération).
+    const allow = login && !real.length ? this.decoyCredentials(login) : real;
     const options = await generateAuthenticationOptions({ rpID: this.config.rpId, userVerification: 'required', ...(allow.length ? { allowCredentials: allow } : {}) });
     const ch = this.newChallenge('CONNEXION', options.challenge);
     return { challengeId: ch.id, expiresAt: ch.expiresAt, options };

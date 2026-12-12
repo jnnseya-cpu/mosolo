@@ -12,9 +12,13 @@
  *  - exemptés : sonde `/health` (Cloud Run, Docker), requêtes CORS `OPTIONS`, webhooks signés des prestataires ;
  *  - après un accès réussi, un témoin (cookie) HttpOnly SameSite=Strict est posé : les requêtes de l'application qui
  *    portent leur propre en-tête `Authorization: Bearer` (connexion par code) restent admises sans nouvelle saisie.
+ *  - audit de sécurité du 12/12/2026 : dérivation scrypt ASYNCHRONE (la boucle d'événements n'est plus bloquée) et
+ *    budget de tentatives Basic par adresse IP (10 par minute — par défaut, à confirmer par le maître d'ouvrage ;
+ *    MOSOLO_TENTATIVES_PAR_MINUTE) vérifié AVANT toute dérivation : 429 + Retry-After au-delà.
  */
-import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
+import { TokenBucket, attemptBudgetFromEnv } from '../plugins/socle/rate-limit.js';
 import { ConfigurationError, isDemoMode } from './auth.js';
 
 export const DEMO_ACCESS_ENV = 'MOSOLO_DEMO_ACCESS_PASSWORD';
@@ -25,6 +29,10 @@ const digest = (s: string) => createHash('sha256').update(s, 'utf8').digest();
 /** Mot de passe : dérivation scrypt salée (coût volontaire contre la force brute, 01/12/2026). */
 const SEL = randomBytes(16);
 const derive = (s: string) => scryptSync(s, SEL, 32, { N: 16384, r: 8, p: 1 });
+/** Même dérivation, asynchrone : utilisée pour chaque requête (jamais de scrypt synchrone sur le chemin d'une requête). */
+const deriveAsync = (s: string) => new Promise<Buffer>((resolve, reject) => {
+  scrypt(s, SEL, 32, { N: 16384, r: 8, p: 1 }, (err, key) => (err ? reject(err) : resolve(key)));
+});
 
 /** Mot de passe d'accès configuré (null : garde inactif). Refus explicite d'un mot de passe trop court. */
 export function demoAccessPassword(env: NodeJS.ProcessEnv = process.env): string | null {
@@ -52,6 +60,8 @@ export function installDemoAccessGate(app: FastifyInstance, env: NodeJS.ProcessE
   const expected = derive(password);
   const cookieValue = createHmac('sha256', password).update('mosolo-demo-acces/1').digest('hex');
   const expectedCookie = digest(cookieValue);
+  const budget = attemptBudgetFromEnv(env);
+  const attempts = new TokenBucket(budget.capacity, budget.refillMs);
   app.addHook('onRequest', async (req, reply) => {
     if (exempt(req.method, req.url)) return;
     const cookies = typeof req.headers.cookie === 'string' ? req.headers.cookie : '';
@@ -60,9 +70,15 @@ export function installDemoAccessGate(app: FastifyInstance, env: NodeJS.ProcessE
     const h = req.headers.authorization;
     const m = typeof h === 'string' ? /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(h.trim()) : null;
     if (m) {
+      // Budget par IP AVANT la dérivation scrypt (déni de service par calcul).
+      const t = attempts.take(`ip:${req.ip}`, Date.now());
+      if (!t.allowed) {
+        return reply.code(429).header('retry-after', String(t.retryAfterS)).type('application/problem+json')
+          .send({ type: 'urn:mosolo:probleme:demo-access-throttled', title: 'Accès à la démonstration', status: 429, code: 'DEMO_ACCESS_THROTTLED', detail: `Trop de tentatives depuis cette adresse : réessayez dans ${t.retryAfterS} s.`, retryAfter: t.retryAfterS });
+      }
       const decoded = Buffer.from(m[1]!, 'base64').toString('utf8');
       const given = decoded.includes(':') ? decoded.slice(decoded.indexOf(':') + 1) : decoded;
-      if (given.length <= 256 && timingSafeEqual(derive(given), expected)) {
+      if (given.length <= 256 && timingSafeEqual(await deriveAsync(given), expected)) {
         // L'en-tête Basic n'est pas un jeton de session : retiré avant l'authentification des routes.
         delete req.headers.authorization;
         const secure = req.protocol === 'https' ? '; Secure' : '';
