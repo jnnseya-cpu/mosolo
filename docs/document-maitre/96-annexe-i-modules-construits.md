@@ -2347,5 +2347,9 @@ par R26 seul (décision du 01/10/2026, atténuée par MFA et alerte) ; unicité 
 l'appropriation d'un NIF par un tiers ; option `MOSOLO_DEMO_CREDENTIALS` ; validation de la compensation AVIA par le
 Trésor ; clés des points de paiement et d'intégrité encore facultatives en production ; jeton de session dans le
 stockage du navigateur ; procédure de perte de clé d'accès ; oracle « numéro déjà inscrit » à l'inscription.
+**Chaîne de développement** : Vite 5 → 8 (Rolldown), Vitest 2 → 5, greffons React 6 et PWA 2 ; vulnérabilités des
+dépendances de développement ramenées de 9 (dont 2 critiques) à 4 modérées (chaîne `glob` de workbox, construction
+seulement) ; dépendances de production : 0. Analyse CodeQL du commit : aucun signalement nouveau réel (règles déjà
+examinées le 01/12/2026, scripts et tests).
 Tests : `securite-mandats`, `securite-delegations`, `securite-donnees-canaux`, `bouclier` (complétés) et les suites
 modifiées par les correctifs ; `frontend/test/securite-traduction-donnees.test.ts`.

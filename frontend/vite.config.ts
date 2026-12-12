@@ -25,7 +25,7 @@ function ocrAssets(): Plugin {
   return {
     name: 'mosolo-ocr-assets',
     buildStart() {
-      const out = join(__dirname, 'public', 'ocr');
+      const out = join(import.meta.dirname, 'public', 'ocr');
       mkdirSync(out, { recursive: true });
       for (const [src, name] of files) {
         const dest = join(out, name);
@@ -100,8 +100,9 @@ export default defineConfig({
     }),
   ],
   // Construction sobre en mémoire : l'hébergement de démonstration (512 Mo) ne tient pas le calcul des tailles gzip ni
-  // les écritures de fichiers en parallèle d'un bundle de plus de 1 300 modules.
-  build: { reportCompressedSize: false, sourcemap: false, rollupOptions: { maxParallelFileOps: 2 } },
+  // les écritures de fichiers en parallèle d'un bundle de plus de 1 300 modules. Vite 8 (12/2026) : Rolldown (natif)
+  // remplace Rollup et n'a plus d'option « maxParallelFileOps » ; la construction sobre est conservée par le reste.
+  build: { reportCompressedSize: false, sourcemap: false },
   // Travailleurs en modules ES (MapLibre 6 crée un Worker de type « module »).
   worker: { format: 'es' },
   server: { port: 5173 },
