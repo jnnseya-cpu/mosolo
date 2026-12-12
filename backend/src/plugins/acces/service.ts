@@ -13,7 +13,7 @@ import type { AppContext } from '../../context.js';
 import { actorOf, type AuditActor } from '../../core/audit.js';
 import { ACR, hasAcr, isDemoMode, type User } from '../../core/auth.js';
 import { HOUR_MS, isoDate, kinshasaDate } from '../../core/clock.js';
-import { hmacSha256Hex, randomSecret, sha256Hex } from '../../core/crypto.js';
+import { hmacSha256Hex, randomSecret, safeEqualHex, sha256Hex } from '../../core/crypto.js';
 import { ApiError, conflict, forbidden, notFound, unauthorized, unprocessable } from '../../core/errors.js';
 import { assertDistinctPerson, evaluate, registerPersonResolver, registerRelatedTaxpayersResolver, type AnyAction } from '../../core/policy.js';
 import { IdGenerator, InMemoryAppendOnlyRepository, InMemoryRepository } from '../../core/repository.js';
@@ -206,7 +206,7 @@ export class AccesService {
       this.otps.update({ ...c, status: 'EXPIRE' });
       throw unprocessable('OTP_EXPIRED', 'Code expiré : demandez un nouveau code.');
     }
-    if (sha256Hex(`${c.id}:${code}`) !== c.codeHash) {
+    if (!safeEqualHex(sha256Hex(`${c.id}:${code}`), c.codeHash)) {
       const attempts = c.attempts + 1;
       this.otps.update({ ...c, attempts, status: attempts >= OTP_MAX_ATTEMPTS ? 'BLOQUE' : 'EN_ATTENTE' });
       throw unprocessable('OTP_INVALID', `Code incorrect (${OTP_MAX_ATTEMPTS - attempts} essai(s) restant(s)).`);
@@ -980,7 +980,7 @@ export class AccesService {
     const i = this.invitationByToken(input.token);
     this.assertOpen(i);
     if (normalizePhone(input.phone) !== i.phone) this.failAttempt(i, 'INVITATION_PHONE_MISMATCH', 'Ce lien ne fonctionne qu’avec le numéro invité.', 403);
-    if (sha256Hex(`${i.id}:${input.code}`) !== i.codeHash) this.failAttempt(i, 'INVITATION_CODE_INVALID', 'Code d’invitation incorrect.', 422);
+    if (!safeEqualHex(sha256Hex(`${i.id}:${input.code}`), i.codeHash)) this.failAttempt(i, 'INVITATION_CODE_INVALID', 'Code d’invitation incorrect.', 422);
     const needsPasskey = i.canInvite || i.roles.some((r) => SENSITIVE_ROLES.includes(r));
     if (needsPasskey && input.mfaMethod !== 'PASSKEY') {
       throw unprocessable('PHISHING_RESISTANT_MFA_REQUIRED', 'Rôle sensible : une clé d’accès résistante à l’hameçonnage (passkey) est obligatoire.');
@@ -1006,7 +1006,7 @@ export class AccesService {
     }
     this.assertOpen(i);
     if (input.otpCode) {
-      if (sha256Hex(`${i.id}:${input.otpCode}`) !== i.codeHash) this.failAttempt(i, 'INVITATION_CODE_INVALID', 'Code reçu par la personne incorrect.', 422);
+      if (!safeEqualHex(sha256Hex(`${i.id}:${input.otpCode}`), i.codeHash)) this.failAttempt(i, 'INVITATION_CODE_INVALID', 'Code reçu par la personne incorrect.', 422);
     } else if (!input.witness) {
       throw unprocessable('PRESENCE_PROOF_REQUIRED', 'Code reçu sur le téléphone de la personne ou témoin identifié requis (empreinte désactivée tant que J18 n’est pas certifié).');
     }
@@ -1796,7 +1796,10 @@ export class AccesService {
   /** Périmètre d'un mandat : action et objet (utilisable par les autres modules avant un acte du mandataire). */
   mandateAllows(userId: string, taxpayerId: string, action: MandateAction, objectId?: string): boolean {
     this.sweep();
+    // Période de validité : un mandat daté dans le futur n'ouvre encore rien (audit du 12/12/2026).
+    const today = this.today();
     return !!this.mandates.findOne((m) => m.mandataireUserId === userId && m.mandantTaxpayerId === taxpayerId && m.status === 'ACTIF'
+      && m.validFrom <= today && today <= m.validTo
       && m.scope.includes(action) && (!objectId || m.objectIds.length === 0 || m.objectIds.includes(objectId)));
   }
 }

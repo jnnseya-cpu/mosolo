@@ -39,6 +39,8 @@ export interface Resource {
   communes?: string[];
   /** Contexte d'une recommandation d'IA */
   context?: string;
+  /** Objet visé (bien, véhicule…) : un mandat limité à certains objets ne vaut que pour eux (audit du 12/12/2026). */
+  objectId?: string;
 }
 
 /** Niveau d'accès accordé : complet ou minimal (données masquées, ex. agent de terrain). */
@@ -62,6 +64,23 @@ const inTerritory =
 const contextIn =
   (...ctx: string[]): Grant =>
   (_u, r) => (r.context !== undefined && ctx.includes(r.context) ? 'full' : false);
+
+/**
+ * Mandats (audit du 12/12/2026) : un mandat n'ouvre que son PÉRIMÈTRE — portée (consulter, déclarer, payer, contester),
+ * objets désignés et période de validité — et non tous les droits sur le mandant. La brique `mandant` reste la porte
+ * d'entrée ; le module « acces » branche ici la vérification du mandat réel.
+ */
+export type PorteeMandat = 'CONSULTER' | 'DECLARER' | 'PAYER' | 'CONTESTER';
+type ResolveurMandat = (userId: string, taxpayerId: string, portee: PorteeMandat, objectId?: string) => boolean;
+let resolveurMandat: ResolveurMandat | null = null;
+export function registerMandateResolver(fn: ResolveurMandat | null): void { resolveurMandat = fn; }
+/** Portée de mandat exigée par une action : payer, contester, consulter ; tout le reste est une déclaration. */
+export function porteeMandat(action: string): PorteeMandat {
+  if (/^payment\.create$|:purchase$|session\.create$|reservation\.request$/.test(action)) return 'PAYER';
+  if (/contest|^appeal\.submit$|:observations$/.test(action)) return 'CONTESTER';
+  if (/read|lire|:own$|\.own$|mine$|export$|check$|attester$|controler$/.test(action)) return 'CONSULTER';
+  return 'DECLARER';
+}
 
 /** Briques de décision réutilisables par les modules d'extension. */
 export const GRANTS = { always, minimal, ownTaxpayer, mandant, sameEntity, inTerritory, contextIn } as const;
@@ -258,7 +277,9 @@ export function evaluate(principal: Principal, action: AnyAction, resource: Reso
   for (const role of principal.roles) {
     const g = grants[role];
     if (!g) continue;
-    const a = g(principal, resource);
+    let a = g(principal, resource);
+    // Mandataire : le mandat réel doit couvrir cette portée, cet objet et la date du jour.
+    if (a && g === mandant && resolveurMandat && resource.taxpayerId !== undefined && !resolveurMandat(principal.id, resource.taxpayerId, porteeMandat(String(action)), resource.objectId)) a = false;
     if (a === 'full') return 'full';
     if (a === 'minimal') best = 'minimal';
   }

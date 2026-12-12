@@ -3,6 +3,7 @@
  * politique (`authorize`) côté serveur ; les routes publiques (/v1/public/…) ne renvoient jamais de donnée individuelle.
  */
 import type { FastifyInstance } from 'fastify';
+import { cheminCanonique } from '../../core/chemin.js';
 import { z } from 'zod';
 import { requireUser } from '../../core/auth.js';
 import { parse, isRealCalendarDate } from '../../core/http.js';
@@ -30,7 +31,7 @@ export function registerCitoyenRoutes(app: FastifyInstance, ctx: AppContext, svc
   });
   app.addHook('onSend', async (req, reply, payload) => {
     if (reply.statusCode >= 500) return payload;
-    const path = req.url.split('?')[0] ?? '';
+    const path = cheminCanonique(req.url);
     if (req.method === 'POST' && path === '/v1/registrations' && reply.statusCode < 300 && typeof payload === 'string') {
       // Module 2 : enrôlements par canal (application installée ou web).
       try {

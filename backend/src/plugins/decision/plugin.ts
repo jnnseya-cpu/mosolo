@@ -11,6 +11,7 @@
  * Aucune route de ce module ne modifie une donnée financière ; l'IA n'y crée ni dette, ni sanction, ni transfert.
  */
 import { z } from 'zod';
+import { cheminCanonique } from '../../core/chemin.js';
 import { CURRENCIES, type RoleCode } from '@mosolo/shared';
 import { requireUser } from '../../core/auth.js';
 import { canonicalJson } from '../../core/crypto.js';
@@ -96,7 +97,7 @@ export const decisionPlugin = definePlugin<DecisionService>({
   routes(app, ctx, svc) {
     // ── Module 54 (compléments) : parts de répartition publiques, consultations, publications à temps ──
     app.addHook('onResponse', async (req, reply) => {
-      if (req.method === 'GET' && reply.statusCode === 200 && (req.url.startsWith('/v1/public/transparency') || req.url.startsWith('/v1/public/transparence'))) svc.transparence.count();
+      if (req.method === 'GET' && reply.statusCode === 200 && (cheminCanonique(req.url).startsWith('/v1/public/transparency') || cheminCanonique(req.url).startsWith('/v1/public/transparence'))) svc.transparence.count();
     });
     app.get<{ Params: { period: string } }>('/v1/public/transparence/repartition/:period', async (req) => svc.transparence.shares(req.params.period));
     app.get('/v1/decision/transparence', async (req) => svc.transparence.indicators(requireUser(req)));

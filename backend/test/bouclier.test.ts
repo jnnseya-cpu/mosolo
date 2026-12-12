@@ -124,3 +124,26 @@ describe('Détection automatique des incidents', () => {
     expect(inc[0]!.title).toMatch(/essai\.tache/);
   });
 });
+
+describe('Encodage de contournement (audit du 12/12/2026)', () => {
+  it('un caractère ordinaire encodé dans le chemin (« %6Dandates », « %6Cogin », « %70roviders ») est refusé avant toute route', async () => {
+    const { app } = await env();
+    for (const [i, url] of ['/v1/acces/%6Dandates', '/v1/auth/%6Cogin', '/v1/%70roviders/bitripay/webhooks', '/v1/fiscal/%72elationships/X/close', '/%2e%2e/etc/passwd'].entries()) {
+      const r = await app.inject({ method: 'POST', url, remoteAddress: `102.68.9.${i + 1}`, headers: { 'content-type': 'application/json' }, payload: '{}' });
+      expect(r.statusCode, url).toBe(403);
+      expect(r.json().code, url).toBe('REQUETE_REFUSEE');
+    }
+  });
+
+  it('les encodages légitimes (espaces, accents, apostrophes) restent acceptés', () => {
+    for (const url of ['/v1/x/Ma%20Campagne', '/v1/x/Kinshasa%20%E2%80%94%20Gombe', '/v1/x/r%C3%A9gie', "/v1/x/l'%C3%A9tal"]) expect(analyser(url, undefined), url).toBeNull();
+  });
+});
+
+describe('Bouclier — pas de blocage provoqué par un site tiers (audit du 12/12/2026)', () => {
+  it('une requête d’attaque envoyée par le navigateur depuis un autre site est refusée mais ne compte pas pour le blocage', async () => {
+    const { req } = await env();
+    for (let i = 0; i < 10; i++) expect((await req(`/assets/x.png?q=<script>${i}`, '41.243.7.7', { 'sec-fetch-site': 'cross-site' })).statusCode).toBe(403);
+    expect((await req('/v1/public/ou-va-votre-argent', '41.243.7.7')).statusCode).toBe(200);
+  });
+});

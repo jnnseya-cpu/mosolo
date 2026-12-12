@@ -4,6 +4,7 @@
  * circuits existants (compte unique, relations datées, IGF, baux, titres, verticales, canaux) — aucun circuit parallèle.
  */
 import type { FastifyRequest } from 'fastify';
+import { cheminCanonique } from '../../core/chemin.js';
 import { hasAcr, ACR, type User } from '../../core/auth.js';
 import { unauthorized } from '../../core/errors.js';
 import { authorize, definePolicy, GRANTS } from '../../core/policy.js';
@@ -69,7 +70,7 @@ export class CitoyenService {
   gardeAuthForte(req: FastifyRequest): void {
     const u = req.user;
     if (!u?.auth || !u.roles.some((r) => r === 'R30' || r === 'R31')) return;
-    const path = req.url.split('?')[0] ?? '';
+    const path = cheminCanonique(req.url);
     if (!OPERATIONS_SENSIBLES_CONTRIBUABLE.some((o) => o.method === req.method && o.route.test(path))) return;
     if (hasAcr(u, ACR.MFA) || accesOf(this.ctx)?.mfaActiveUntil(u)) return;
     throw unauthorized('MFA_REQUIRED', 'Opération sensible : validez votre second facteur (code reçu) avant de continuer.');

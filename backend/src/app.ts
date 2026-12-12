@@ -38,7 +38,7 @@ import { registerVaultRoutes } from './modules/vault/routes.js';
 import { seed } from './seed.js';
 import { applyBootstrap, loadBootstrapFile, type BootstrapDocument, type BootstrapReport } from './persistence/bootstrap.js';
 import { DEFAULT_PLUGINS } from './plugins/index.js';
-import { assertModuleAgent, registerAutorisationMontantsResolver } from './core/policy.js';
+import { assertModuleAgent, registerAutorisationMontantsResolver, registerMandateResolver } from './core/policy.js';
 import type { ModuleVerification } from '@mosolo/shared';
 
 declare module 'fastify' {
@@ -128,12 +128,13 @@ export function buildApp(opts: BuildOptions = {}): FastifyInstance {
   const app = Fastify({ logger: opts.logger ? loggerOptions() : false, bodyLimit: 1_048_576, trustProxy: trustProxyFromEnv(process.env), ...(https ? { https } : {}) }) as unknown as FastifyInstance;
   // Corrélation (X-Request-Id) et contexte d'audit : PREMIER crochet, avant l'authentification.
   installRequestCorrelation(app);
-  // Démonstration hébergée : mot de passe d'accès commun si MOSOLO_DEMO_ACCESS_PASSWORD est fournie (troisième passe, D3-06).
-  installDemoAccessGate(app);
   const ctx = createContext(opts);
   // Pare-feu applicatif (01/12/2026) : avant l'authentification et toute route ; `MOSOLO_BOUCLIER=off` le coupe.
+  // Installé AVANT la porte de démonstration (12/12/2026) : un encodage de contournement est refusé avant tout contrôle.
   ctx.bouclier = new Bouclier({ clock: ctx.clock, audit: ctx.audit, alerts: ctx.alerts });
   ctx.bouclier.installer(app);
+  // Démonstration hébergée : mot de passe d'accès commun si MOSOLO_DEMO_ACCESS_PASSWORD est fournie (troisième passe, D3-06).
+  installDemoAccessGate(app);
   const plugins = opts.plugins ?? DEFAULT_PLUGINS;
   const seeded = shouldSeed(opts);
   // Connu des modules dès leur création : hors démonstration, aucun élément fictif de configuration n'est défini.
@@ -142,6 +143,8 @@ export function buildApp(opts: BuildOptions = {}): FastifyInstance {
   ctx.demoExamples = seeded && opts.demoExamples === true;
   // Autorisations d'accès aux montants : réinitialisées à chaque application (le module « acces-montants » les rebranche).
   registerAutorisationMontantsResolver(null);
+  // Périmètre des mandats : réinitialisé à chaque application (le module « acces » le rebranche).
+  registerMandateResolver(null);
   for (const p of plugins) ctx.ext[p.name] = p.create(ctx);
   // Un amorçage réel et des données fictives ne se mélangent jamais.
   const bootstrap = seeded ? undefined : opts.bootstrap ?? (process.env.MOSOLO_BOOTSTRAP_FILE?.trim() ? loadBootstrapFile(process.env.MOSOLO_BOOTSTRAP_FILE.trim()) : undefined);

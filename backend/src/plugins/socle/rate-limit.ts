@@ -7,6 +7,7 @@
  * Aucune sanction : la limitation est temporaire et automatique, elle ne bloque aucun compte.
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { cheminCanonique } from '../../core/chemin.js';
 import type { AppContext } from '../../context.js';
 import { ApiError } from '../../core/errors.js';
 import { isAliasRoute } from '../../core/alias.js';
@@ -131,7 +132,7 @@ export function installRateLimit(app: FastifyInstance, ctx: AppContext, config: 
   // Ajouté après le crochet d'identification (app.ts) : l'utilisateur est déjà résolu.
   app.addHook('onRequest', async (req, reply) => {
     if (req.method === 'OPTIONS') return;
-    const path = req.url.split('?')[0] ?? req.url;
+    const path = cheminCanonique(req.url);
     if (config.exempt.includes(path)) return;
     // Fichiers de l'application web servie par le même service (scripts, feuilles de style, icônes, pages du client) :
     // hors limitation de l'API (deuxième passe adverse, 27/09/2026). Un chargement de l'application demande des dizaines
@@ -143,7 +144,7 @@ export function installRateLimit(app: FastifyInstance, ctx: AppContext, config: 
     // comptée, avec le palier de la route canonique (public, authentification ou global) — jamais deux fois.
     if (isAliasRoute(req)) return;
     const now = ctx.clock.now().getTime();
-    const tiers: ('auth' | 'public' | 'global')[] = tierOf(req.url) === 'global' ? ['global'] : [tierOf(req.url), 'global'];
+    const tiers: ('auth' | 'public' | 'global')[] = tierOf(cheminCanonique(req.url)) === 'global' ? ['global'] : [tierOf(cheminCanonique(req.url)), 'global'];
     for (const t of tiers) {
       // Palier d'authentification : toujours par IP (on n'est pas encore authentifié).
       const key = t === 'auth' ? `ip:${req.ip}` : clientKey(req);

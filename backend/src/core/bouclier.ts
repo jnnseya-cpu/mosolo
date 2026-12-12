@@ -13,6 +13,7 @@
  * Les adresses ne sont jamais affichées en clair : empreinte (HMAC) et forme masquée seulement.
  */
 import { createHmac, randomBytes } from 'node:crypto';
+import { encodageSuspect } from './chemin.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { AuditLog } from './audit.js';
 import type { Clock } from './clock.js';
@@ -69,6 +70,7 @@ function decoder(s: string): { texte: string; invalide: boolean } {
 /** Analyse une requête : code de la première signature reconnue, ou null. Pure, testable. */
 export function analyser(url: string, userAgent: string | undefined): string | null {
   if (url.length > 4096) return 'URL_TROP_LONGUE';
+  if (encodageSuspect(url)) return 'ENCODAGE_CONTOURNEMENT';
   const { texte, invalide } = decoder(url);
   if (invalide) return 'ENCODAGE_INVALIDE';
   if (caractereInterdit(texte) || caractereInterdit(url.toLowerCase())) return 'CARACTERE_INTERDIT';
@@ -110,6 +112,10 @@ export class Bouclier {
     const motif = analyser(req.url, Array.isArray(ua) ? ua[0] : ua);
     if (!motif) return { refus: false };
     const fenetre = BOUCLIER_PARAMETRES.fenetreMinutes * 60_000;
+    // Requête déclenchée par un AUTRE site dans le navigateur d'un visiteur (image ou lien piégé) : refusée, mais elle ne
+    // compte pas pour le blocage — sinon un site tiers ferait bloquer l'adresse de ses visiteurs (audit du 12/12/2026).
+    const sfs = req.headers['sec-fetch-site'];
+    if ((Array.isArray(sfs) ? sfs[0] : sfs) === 'cross-site') return { refus: true, code: 'REQUETE_REFUSEE' };
     e.refus = [...e.refus.filter((x) => t - x < fenetre), t];
     e.motifs = [...new Set([...e.motifs, motif])].slice(-10);
     const cle = this.cle(ip);

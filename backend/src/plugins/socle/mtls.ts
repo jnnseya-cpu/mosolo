@@ -13,6 +13,7 @@
  * Toute présentation refusée est journalisée (qui, quoi, pourquoi) et renvoie 403.
  */
 import { readFileSync } from 'node:fs';
+import { cheminCanonique } from '../../core/chemin.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { AppContext } from '../../context.js';
 import { ConfigurationError } from '../../core/auth.js';
@@ -76,7 +77,7 @@ export function clientFingerprint(req: FastifyRequest, cfg: MtlsConfig): string 
 export function installMtls(app: FastifyInstance, ctx: AppContext, cfg: MtlsConfig): void {
   if (cfg.mode === 'off') return;
   app.addHook('onRequest', async (req) => {
-    const path = req.url.split('?')[0] ?? '';
+    const path = cheminCanonique(req.url);
     if (!cfg.paths.some((p) => path.startsWith(p))) return;
     const fp = clientFingerprint(req, cfg);
     const label = fp ? cfg.allow.get(fp) : undefined;

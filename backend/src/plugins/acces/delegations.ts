@@ -42,7 +42,9 @@ export interface Delegation {
   motif: string;
   from: string;
   to: string;
-  status: 'PROPOSEE' | 'ACTIVE' | 'REFUSEE' | 'TERMINEE' | 'EXPIREE';
+  status: 'PROPOSEE' | 'PLANIFIEE' | 'ACTIVE' | 'REFUSEE' | 'TERMINEE' | 'EXPIREE';
+  /** Territoire du délégataire avant la délégation (restauré à la fin) — `null` : aucun territoire. */
+  territoireAvant?: string[] | null;
   requestedAt: string;
   decision?: { by: string; at: string; approve: boolean; motif: string };
   /** Rôles effectivement ajoutés au délégataire (retirés à la fin). */
@@ -104,11 +106,29 @@ export class DelegationService {
       this.ctx.audit.append({ actor: actorOf(user), action: 'acces.delegation.refused', resourceType: 'delegation', resourceId: id, details: { motif: input.motif } });
       return out;
     }
+    // Délégation datée dans le futur : approuvée mais PLANIFIÉE ; les rôles n'arrivent qu'au premier jour (audit 12/12/2026).
+    if (d.from > this.today()) {
+      const out = this.delegations.update({ ...d, status: 'PLANIFIEE', decision });
+      this.ctx.audit.append({ actor: actorOf(user), action: 'acces.delegation.scheduled', resourceType: 'delegation', resourceId: id, details: { delegateId: d.delegateId, from: d.from, to: d.to } });
+      return out;
+    }
+    return this.activer({ ...d, decision }, actorOf(user));
+  }
+
+  /**
+   * Activation : rôles ajoutés et territoire BORNÉ — un délégataire sans territoire reçoit celui de la délégation (ou du
+   * délégant), jamais toute la ville-province ; son territoire d'origine est restauré à la fin (audit du 12/12/2026).
+   */
+  private activer(d: Delegation, actor: ReturnType<typeof actorOf> | { kind: 'system'; id: string }) {
     const delegate = this.ctx.users.get(d.delegateId)!;
+    const delegator = this.ctx.users.get(d.delegatorId);
     const granted = d.roles.filter((r) => !delegate.roles.includes(r));
     this.ctx.users.setRoles(delegate.id, [...delegate.roles, ...granted]);
-    const out = this.delegations.update({ ...d, status: 'ACTIVE', decision, granted });
-    this.ctx.audit.append({ actor: actorOf(user), action: 'acces.delegation.granted', resourceType: 'delegation', resourceId: id, details: { delegateId: d.delegateId, granted, to: d.to }, before: { roles: delegate.roles.filter((r) => !granted.includes(r)) }, after: { roles: [...delegate.roles] } });
+    const borne = d.scope.territory ?? delegator?.territory;
+    const territoireAvant = delegate.territory ? [...delegate.territory] : null;
+    if (!delegate.territory && borne) this.ctx.users.setTerritory(delegate.id, borne);
+    const out = this.delegations.update({ ...d, status: 'ACTIVE', granted, territoireAvant });
+    this.ctx.audit.append({ actor, action: 'acces.delegation.granted', resourceType: 'delegation', resourceId: d.id, details: { delegateId: d.delegateId, granted, to: d.to, territoire: borne ?? null }, before: { roles: delegate.roles.filter((r) => !granted.includes(r)) }, after: { roles: [...delegate.roles, ...granted] } });
     return out;
   }
 
@@ -122,6 +142,8 @@ export class DelegationService {
     // Retrait des seuls rôles accordés par cette délégation (sauf s'ils restent accordés par une autre délégation active).
     const stillGranted = new Set(this.delegations.find((x) => x.id !== d.id && x.status === 'ACTIVE' && x.delegateId === d.delegateId).flatMap((x) => x.granted));
     if (delegate) this.ctx.users.setRoles(delegate.id, delegate.roles.filter((r) => !d.granted.includes(r) || stillGranted.has(r)));
+    // Territoire d'origine restauré (sauf si une autre délégation active le borne encore).
+    if (delegate && d.territoireAvant !== undefined && !this.delegations.find((x) => x.id !== d.id && x.status === 'ACTIVE' && x.delegateId === d.delegateId).length) this.ctx.users.setTerritory(delegate.id, d.territoireAvant ?? undefined);
     const out = this.delegations.update({ ...d, status: user === 'system' ? 'EXPIREE' : 'TERMINEE', ended: { by: user === 'system' ? 'echeancier' : user.id, at: this.now(), reason } });
     this.ctx.audit.append({ actor: user === 'system' ? { kind: 'system', id: 'echeancier' } : actorOf(user), action: user === 'system' ? 'acces.delegation.expired' : 'acces.delegation.ended', resourceType: 'delegation', resourceId: id, details: { removed: d.granted, reason } });
     return out;
@@ -134,6 +156,11 @@ export class DelegationService {
   sweep() {
     const today = this.today();
     const expired = this.delegations.find((d) => d.status === 'ACTIVE' && d.to < today).map((d) => this.end('system', d.id, `Échéance de la délégation (${d.to})`).id);
+    // Délégations planifiées dont le premier jour est arrivé (ou expirées avant d'avoir commencé).
+    for (const d of this.delegations.find((x) => x.status === 'PLANIFIEE' && x.from <= today)) {
+      if (d.to < today) this.delegations.update({ ...d, status: 'EXPIREE', ended: { by: 'echeancier', at: this.now(), reason: 'Période échue avant activation' } });
+      else this.activer(d, { kind: 'system', id: 'echeancier' });
+    }
     const assignments = (this.ctx.ext.terrain as Terrain | undefined)?.expireAssignments?.() ?? [];
     this.acces().sweep();
     return { delegationsExpired: expired, assignmentsRevoked: assignments };

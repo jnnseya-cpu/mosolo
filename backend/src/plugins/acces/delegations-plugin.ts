@@ -42,6 +42,17 @@ export const accesDelegationsPlugin = definePlugin<DelegationService>({
       t.unref();
       app.addHook('onClose', async () => clearInterval(t));
     }
+    // Échéances des délégations vérifiées au plus une fois par minute à l'arrivée des requêtes, en plus du passage horaire :
+    // une délégation échue ou pas encore commencée ne donne aucun droit entre deux passages (audit du 12/12/2026).
+    let dernierPassage = 0;
+    app.addHook('onRequest', async (req) => {
+      // L'échéancier explicite fait lui-même le passage et en rend compte.
+      if (req.routeOptions.url === '/v1/acces/echeancier') return;
+      const t = ctx.clock.now().getTime();
+      if (t - dernierPassage < 60_000) return;
+      dernierPassage = t;
+      svc.sweep();
+    });
     app.get('/v1/acces/delegations', async (req) => svc.view(requireUser(req)));
     app.post('/v1/acces/delegations', async (req, reply) => {
       const b = parse(z.object({

@@ -14,6 +14,7 @@
  *    portent leur propre en-tête `Authorization: Bearer` (connexion par code) restent admises sans nouvelle saisie.
  */
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { cheminCanonique } from './chemin.js';
 import type { FastifyInstance } from 'fastify';
 import { ConfigurationError, isDemoMode } from './auth.js';
 
@@ -37,12 +38,13 @@ export function demoAccessPassword(env: NodeJS.ProcessEnv = process.env): string
 const STATIC_FILE = /^\/(?!v1\/)(?:assets|media|icons|map|ocr|tiles|fonts)\/[^?#]+$|^\/(?!v1\/)[^/?#]+\.(?:js|mjs|css|png|webp|svg|ico|webmanifest|json|woff2?)$/;
 
 function exempt(method: string, url: string): boolean {
-  const path = url.split('?')[0] ?? url;
+  const path = cheminCanonique(url);
   if (method === 'OPTIONS' || path === '/health' || /^\/v1\/providers\/[^/]+\/webhooks$/.test(path)) return true;
   // Fichiers statiques de l'application (code public, aucune donnée) : exemptés pour que la page se charge même quand
   // un navigateur (onglets intégrés des applications mobiles) ne renvoie ni l'identifiant Basic ni le témoin pour les
   // ressources de la page (28/09/2026). Les pages HTML et toute l'API /v1 restent protégées.
-  return (method === 'GET' || method === 'HEAD') && STATIC_FILE.test(path);
+  // Jamais l'API ni les pages légères : un chemin d'API qui finit par « .js » n'est pas un fichier statique (audit 12/12/2026).
+  return (method === 'GET' || method === 'HEAD') && STATIC_FILE.test(path) && !path.startsWith('/v1/') && !path.startsWith('/l/');
 }
 
 /** Installe le garde (premier crochet utile, avant la résolution de l'utilisateur de démonstration). */

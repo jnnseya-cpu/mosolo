@@ -11,6 +11,7 @@
  *  - Mesure d'audience anonyme (visites par page et par jour, sans cookie ni adresse) pour les indicateurs du module.
  */
 import { createHash, randomBytes } from 'node:crypto';
+import { cheminCanonique } from '../../core/chemin.js';
 import type { FastifyRequest } from 'fastify';
 import { ENROLMENT_PROFILES, isRuleExecutable, Money, type RuleSheet } from '@mosolo/shared';
 import type { AppContext } from '../../context.js';
@@ -83,7 +84,7 @@ export class PortailPublicService {
   /** Garde des formulaires publics (appelée avant chaque requête). */
   garde(req: FastifyRequest): void {
     if (!this.antiRobot) return;
-    const path = req.url.split('?')[0];
+    const path = cheminCanonique(req.url);
     if (!PROTEGES.some((p) => p.method === req.method && p.path === path)) return;
     // Un agent authentifié (guichet, enrôlement assisté) n'est pas un robot : le défi vise le public anonyme.
     if (req.user) return;

@@ -1,5 +1,6 @@
 /** Routes du scellement du journal et de la surveillance transverse (appareils, GPS, DLP, plafonds de références). */
 import type { FastifyInstance } from 'fastify';
+import { cheminCanonique } from '../../../core/chemin.js';
 import { z } from 'zod';
 import type { AppContext } from '../../../context.js';
 import { requireUser } from '../../../core/auth.js';
@@ -63,7 +64,7 @@ export function registerSecuriteRoutes(app: FastifyInstance, ctx: AppContext, sv
     const u = req.user;
     if (!u || reply.statusCode >= 400) return;
     try {
-      if (surveillance.isPersonalRead(req.method, req.url)) surveillance.countRead(u.id, u.roles, req.correlationId ?? `${req.id}`, ctx.clock.now().toISOString());
+      if (surveillance.isPersonalRead(req.method, cheminCanonique(req.url))) surveillance.countRead(u.id, u.roles, req.correlationId ?? `${req.id}`, ctx.clock.now().toISOString());
       const device = deviceOf(req);
       if (device.deviceId || device.deviceFingerprint) {
         const socle = ctx.ext.socle as { idp?: { sessions?: { get(id: string): { sharedDevice?: boolean } | undefined } } } | undefined;

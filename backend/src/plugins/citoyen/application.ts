@@ -12,6 +12,7 @@
  * Aucune validité n'est calculée sur l'horloge du téléphone : les titres portent l'heure serveur (§ 19A.6).
  */
 import { randomUUID } from 'node:crypto';
+import { cheminCanonique } from '../../core/chemin.js';
 import type { FastifyRequest } from 'fastify';
 import type { AppContext } from '../../context.js';
 import type { User } from '../../core/auth.js';
@@ -138,7 +139,7 @@ export class ApplicationService {
   garde(req: FastifyRequest): void {
     const id = header(req);
     if (!id) return;
-    const route = (req.url.split('?')[0] ?? '');
+    const route = cheminCanonique(req.url);
     if (!SENSIBLES.some((r) => r.test(route))) return;
     const i = this.installations.get(id);
     if (i?.integrite.statut === 'COMPROMIS') {
@@ -151,7 +152,7 @@ export class ApplicationService {
   compter(req: FastifyRequest, statusCode: number, body?: unknown): void {
     const id = header(req);
     if (!id || req.method !== 'POST') return;
-    const route = req.url.split('?')[0] ?? '';
+    const route = cheminCanonique(req.url);
     if (!TRANSACTIONS.some((r) => r.test(route))) return;
     const i = this.installations.get(id);
     if (!i) return;

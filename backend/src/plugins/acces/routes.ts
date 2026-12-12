@@ -6,7 +6,7 @@ import type { AppContext } from '../../context.js';
 import { isDemoMode, requireUser } from '../../core/auth.js';
 import { conflict, notFound, unprocessable } from '../../core/errors.js';
 import { currentAuditContext, isoDateString, parse, isRealCalendarDate } from '../../core/http.js';
-import { authorize } from '../../core/policy.js';
+import { assertDistinctPerson, authorize } from '../../core/policy.js';
 import {
   ACCESS_LEVELS, CHANNELS, CONSULTATION_PURPOSES, ENTITY_KIND_LABELS, ENTITY_KINDS, LEGAL_FORMS, LEVEL_INFO, LEVEL_RIGHTS, MANDATE_ACTIONS,
   PROOF_MECHANISMS, PROOF_TYPES, ROLE_LEVEL, SENSITIVE_ROLES, TAXABLE_FACTS, VALIDITY_MODELS,
@@ -128,6 +128,8 @@ export function registerAccesRoutes(app: FastifyInstance, ctx: AppContext, svc: 
     const agent = ctx.users.get(req.params.id);
     if (!agent) throw notFound('USER_NOT_FOUND', 'Compte inconnu.');
     authorize(u, 'acces:agent.modules', { entity: agent.entity });
+    // Personne ne se rattache lui-même à des modules de contrôle (même personne derrière deux comptes comprise).
+    assertDistinctPerson(u.id, [agent.id], 'Le rattachement aux modules est décidé par une autre personne que l’agent.');
     if (!agent.roles.some((r) => (ROLES_AGENTS_TERRAIN as readonly string[]).includes(r))) throw unprocessable('NOT_A_FIELD_AGENT', 'Le rattachement aux modules concerne les agents de terrain (R09, R10, R11).');
     const body = parse(z.object({ modules: z.array(z.enum(MODULE_VERIFICATION_CODES as [ModuleVerification, ...ModuleVerification[]])).min(1).max(8), motif: z.string().trim().min(5).max(500) }).strict(), req.body);
     const before = agent.modules ?? null;

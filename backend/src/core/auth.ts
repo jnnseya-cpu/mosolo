@@ -102,6 +102,16 @@ export class UserDirectory {
     return out;
   }
 
+  /** Fixe (ou retire) le territoire d'un compte — délégations bornées (audit du 12/12/2026). Journal tenu par l'appelant. */
+  setTerritory(id: string, territory: string[] | undefined): User {
+    const u = this.users.get(id);
+    if (!u) throw new Error(`Utilisateur inconnu : ${id}`);
+    const { territory: _ancien, ...reste } = u;
+    const out: User = territory ? { ...reste, territory: [...new Set(territory)] } : reste;
+    this.users.set(id, out);
+    return out;
+  }
+
   withRole(role: RoleCode): User[] {
     return this.all().filter((u) => u.roles.includes(role));
   }

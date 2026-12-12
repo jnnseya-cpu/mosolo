@@ -3,6 +3,7 @@
  * invitations en cascade, mandats, doublons et fusion, MFA simulé, consultation motivée.
  */
 import type { AppContext } from '../../context.js';
+import { registerMandateResolver } from '../../core/policy.js';
 import { sha256Hex } from '../../core/crypto.js';
 import { conflict } from '../../core/errors.js';
 import { DEMO } from '../../seed.js';
@@ -168,6 +169,8 @@ export const accesPlugin = definePlugin<AccesService>({
   create: (ctx) => {
     registerAccesPolicies();
     const svc = new AccesService(ctx);
+    // Mandats (audit du 12/12/2026) : la politique d'accès vérifie le périmètre réel de chaque mandat.
+    registerMandateResolver((userId, taxpayerId, portee, objectId) => svc.mandateAllows(userId, taxpayerId, portee, objectId));
     // Compte unique (ch. 9) : garde NIF, portes d'accès (mandat, consultation motivée), identité enrichie, contributions.
     branchCompteUnique(ctx, svc);
     // Garde commune de liquidation : tout fait générateur connu n'est revendiqué que par une seule entité (§ 10A.3),
