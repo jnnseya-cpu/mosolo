@@ -13,6 +13,7 @@
  * Les adresses ne sont jamais affichées en clair : empreinte (HMAC) et forme masquée seulement.
  */
 import { createHmac, randomBytes } from 'node:crypto';
+import { isIP } from 'node:net';
 import { encodageSuspect } from './chemin.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { AuditLog } from './audit.js';
@@ -45,7 +46,37 @@ const OUTILS = /\b(?:sqlmap|nikto|nmap|masscan|zgrab|nuclei|wpscan|dirbuster|gob
 /** Jamais filtrés : contrôle de santé (sondes de la plateforme d'hébergement). */
 const EXEMPTES = new Set(['/health', '/healthz', '/ready']);
 
-interface Etat { refus: number[]; bloqueJusqua: number; motifs: string[] }
+interface Etat {
+  refus: number[];
+  bloqueJusqua: number;
+  motifs: string[];
+  /** Agrégation du journal (12/12/2026) : début de la fenêtre journalisée et refus non encore journalisés. */
+  journalDebut?: number;
+  nonJournalises?: number;
+}
+
+/** Plafond dur du nombre d'adresses suivies (audit du 12/12/2026) : au-delà, les plus anciennes sont oubliées. */
+export const BOUCLIER_MAX_ETATS = 100_000;
+
+/**
+ * Clé de suivi d'une adresse (audit du 12/12/2026) : IPv4 telle quelle (IPv4 mappée en IPv6 ramenée à l'IPv4) ; IPv6
+ * regroupée par préfixe /64 — un abonné reçoit en général un /64 entier, sinon il changerait d'adresse à volonté.
+ */
+export function cleAdresse(ip: string): string {
+  const brut = ip.trim().replace(/^\[|\]$/g, '').split('%')[0]!;
+  const mappee = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(brut);
+  if (mappee) return mappee[1]!;
+  if (isIP(brut) !== 6) return brut;
+  const [tete, queue] = brut.toLowerCase().split('::') as [string, string | undefined];
+  const a = tete ? tete.split(':') : [];
+  const b = queue !== undefined && queue !== '' ? queue.split(':') : [];
+  // Un suffixe IPv4 (ex. 64:ff9b::1.2.3.4) compte pour deux groupes.
+  const groupes = (g: string[]) => g.flatMap((x) => (x.includes('.') ? ['0', '0'] : [x]));
+  const ga = groupes(a);
+  const gb = groupes(b);
+  const plein = queue === undefined ? ga : [...ga, ...Array(Math.max(0, 8 - ga.length - gb.length)).fill('0'), ...gb];
+  return `${plein.slice(0, 4).map((x) => (parseInt(x || '0', 16) || 0).toString(16)).join(':')}::/64`;
+}
 export interface Blocage { cle: string; adresseMasquee: string; refus: number; bloqueJusqua: string; motifs: string[] }
 
 export interface BouclierContexte {
@@ -83,6 +114,8 @@ export class Bouclier {
   private readonly etats = new Map<string, Etat>();
   /** Clé d'empreinte des adresses : propre à l'instance, jamais exposée (les adresses ne quittent pas la mémoire). */
   private readonly sel = randomBytes(32);
+  /** Dernier nettoyage des adresses inactives (ms). */
+  private dernierNettoyage = Number.NEGATIVE_INFINITY;
   actif: boolean;
 
   constructor(private readonly ctx: BouclierContexte, env: NodeJS.ProcessEnv = process.env) {
@@ -105,7 +138,7 @@ export class Bouclier {
     const chemin = req.url.split('?')[0] ?? '';
     if (EXEMPTES.has(chemin)) return { refus: false };
     const t = this.now();
-    const ip = req.ip || 'inconnue';
+    const ip = cleAdresse(req.ip || 'inconnue');
     const e = this.etats.get(ip) ?? { refus: [], bloqueJusqua: 0, motifs: [] };
     if (e.bloqueJusqua > t) return { refus: true, code: 'ACCES_BLOQUE_TEMPORAIREMENT', retryAfter: Math.ceil((e.bloqueJusqua - t) / 1000) };
     const ua = req.headers['user-agent'];
@@ -119,16 +152,25 @@ export class Bouclier {
     e.refus = [...e.refus.filter((x) => t - x < fenetre), t];
     e.motifs = [...new Set([...e.motifs, motif])].slice(-10);
     const cle = this.cle(ip);
-    this.ctx.audit.append({
-      actor: { kind: 'public', id: `adresse:${cle}` }, action: 'securite.bouclier.refus', resourceType: 'route', resourceId: `${req.method} ${chemin.slice(0, 200)}`,
-      outcome: 'DENIED', details: { motif, requete: req.id, adresse: this.masque(ip) },
-    });
+    // Journal agrégé (audit du 12/12/2026) : au plus UN événement « refus » par adresse et par fenêtre ; les refus
+    // suivants de la fenêtre sont comptés et reportés dans l'événement de blocage ou dans le prochain « refus ».
+    if (e.journalDebut === undefined || t - e.journalDebut >= fenetre) {
+      this.ctx.audit.append({
+        actor: { kind: 'public', id: `adresse:${cle}` }, action: 'securite.bouclier.refus', resourceType: 'route', resourceId: `${req.method} ${chemin.slice(0, 200)}`,
+        outcome: 'DENIED', details: { motif, requete: req.id, adresse: this.masque(ip), nombre: 1, refusPrecedentsNonJournalises: e.nonJournalises ?? 0, fenetreMinutes: BOUCLIER_PARAMETRES.fenetreMinutes },
+      });
+      e.journalDebut = t;
+      e.nonJournalises = 0;
+    } else {
+      e.nonJournalises = (e.nonJournalises ?? 0) + 1;
+    }
     if (e.refus.length >= BOUCLIER_PARAMETRES.seuilRefus) {
       e.bloqueJusqua = t + BOUCLIER_PARAMETRES.blocageMinutes * 60_000;
       this.ctx.audit.append({
         actor: { kind: 'system', id: 'bouclier' }, action: 'securite.bouclier.blocage', resourceType: 'adresse', resourceId: cle,
-        details: { refus: e.refus.length, motifs: e.motifs, jusqua: new Date(e.bloqueJusqua).toISOString(), adresse: this.masque(ip) },
+        details: { refus: e.refus.length, refusAgreges: e.nonJournalises ?? 0, motifs: e.motifs, jusqua: new Date(e.bloqueJusqua).toISOString(), adresse: this.masque(ip) },
       });
+      e.nonJournalises = 0;
       this.ctx.alerts.raiseOnce(`bouclier:${cle}:${kinshasaDate(this.ctx.clock.now())}`, {
         type: 'BOUCLIER_BLOCAGE', severity: 'HIGH', source: 'bouclier',
         detail: `Adresse ${this.masque(ip)} bloquée ${BOUCLIER_PARAMETRES.blocageMinutes} min après ${e.refus.length} requêtes d’attaque (${e.motifs.join(', ')}).`,
@@ -136,11 +178,27 @@ export class Bouclier {
       });
       this.ctx.incident?.({ empreinte: `BOUCLIER|${kinshasaDate(this.ctx.clock.now())}`, title: 'Tentatives d’attaque bloquées par le bouclier applicatif', service: 'bouclier', severity: 'S3' });
     }
+    // Ordre d'insertion = ordre d'activité : l'adresse revient en fin de table.
+    this.etats.delete(ip);
     this.etats.set(ip, e);
     // Mémoire bornée : on oublie les adresses sans activité récente.
-    if (this.etats.size > 50_000) for (const [k, v] of this.etats) if (v.bloqueJusqua < t && !v.refus.some((x) => t - x < fenetre)) this.etats.delete(k);
+    // Nettoyage au plus une fois par minute (12/12/2026) : un parcours complet à CHAQUE refus coûterait O(n²) sous attaque.
+    if (this.etats.size > 50_000 && t - this.dernierNettoyage >= 60_000) {
+      this.dernierNettoyage = t;
+      for (const [k, v] of this.etats) if (v.bloqueJusqua < t && !v.refus.some((x) => t - x < fenetre)) this.etats.delete(k);
+    }
+    // Plafond dur : au-delà, les adresses les plus anciennement actives sont oubliées.
+    if (this.etats.size > BOUCLIER_MAX_ETATS) {
+      for (const k of this.etats.keys()) {
+        if (this.etats.size <= BOUCLIER_MAX_ETATS) break;
+        this.etats.delete(k);
+      }
+    }
     return e.bloqueJusqua > t ? { refus: true, code: 'ACCES_BLOQUE_TEMPORAIREMENT', retryAfter: Math.ceil((e.bloqueJusqua - t) / 1000) } : { refus: true, code: 'REQUETE_REFUSEE' };
   }
+
+  /** Nombre d'adresses suivies (contrôle du plafond de mémoire). */
+  taille(): number { return this.etats.size; }
 
   /** Blocages en cours (adresses masquées et empreintes seulement). */
   blocages(): Blocage[] {
@@ -150,7 +208,7 @@ export class Bouclier {
 
   /** Levée anticipée par la sécurité (le motif est journalisé par l'appelant). */
   lever(cle: string): boolean {
-    for (const [ip, e] of this.etats) if (this.cle(ip) === cle && e.bloqueJusqua > this.now()) { e.bloqueJusqua = 0; e.refus = []; return true; }
+    for (const [ip, e] of this.etats) if (this.cle(ip) === cle && e.bloqueJusqua > this.now()) { e.bloqueJusqua = 0; e.refus = []; e.journalDebut = undefined; e.nonJournalises = 0; return true; }
     return false;
   }
 

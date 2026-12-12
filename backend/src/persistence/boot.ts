@@ -25,6 +25,16 @@ const consoleLog: BootLog = {
 const MIN_KEY_LENGTH = 32;
 
 /**
+ * Clés dont l'absence ferait utiliser une clé ÉPHÉMÈRE : obligatoires en production (audit du 12/12/2026).
+ * MOSOLO_PAYMENT_POINT_MASTER_KEY et MOSOLO_INTEGRITE_KEY restent « recommandées » (repli sur une clé dérivée, signalé
+ * par la santé des clés) conformément à la liste documentée (infra/vps/.env.example) : leur caractère obligatoire est
+ * soumis à l'arbitrage du maître d'ouvrage (voir CLES_RECOMMANDEES_PRODUCTION).
+ */
+export const CLES_STABLES_PRODUCTION = ['MOSOLO_JWT_PRIVATE_KEY'] as const;
+/** Clés recommandées en production : avertissement au démarrage (jamais bloquant tant que non arbitré). */
+export const CLES_RECOMMANDEES_PRODUCTION = ['MOSOLO_PAYMENT_POINT_MASTER_KEY', 'MOSOLO_INTEGRITE_KEY'] as const;
+
+/**
  * Contrôle de démarrage HORS DÉMONSTRATION (les deux points d'entrée) : sans clés de signature stables, les
  * quittances et les clôtures signées au démarrage précédent deviendraient invérifiables (clé éphémère) — refus.
  *   - MOSOLO_RECEIPT_SIGNING_KEY : clé privée Ed25519 PKCS#8 (PEM ou base64 DER), lue par modules/receipts ; anciennes
@@ -45,6 +55,13 @@ export function assertBootSecrets(env: NodeJS.ProcessEnv = process.env): void {
   }
   // Production (NODE_ENV=production) : jamais de stockage en mémoire — un redémarrage effacerait paiements et quittances.
   if (isProduction(env) && !env.DATABASE_URL?.trim()) missing.push('DATABASE_URL');
+  // Audit du 12/12/2026 : en production, jamais de clé éphémère pour les jetons de session (sinon toutes les sessions
+  // sont perdues ou falsifiables au redémarrage). Hors production (préproduction), comportement historique conservé.
+  if (isProduction(env)) {
+    for (const name of CLES_STABLES_PRODUCTION) if (!env[name]?.trim()) missing.push(name);
+    const repli = CLES_RECOMMANDEES_PRODUCTION.filter((n) => !env[n]?.trim());
+    if (repli.length) console.warn(`[demarrage] Production sans ${repli.join(', ')} : clé de repli utilisée (recommandé : clés séparées — arbitrage du maître d’ouvrage attendu).`);
+  }
   if (missing.length) {
     throw new ConfigurationError(`Démarrage refusé hors mode démonstration : ${missing.join(', ')} obligatoire(s) (clés stables — sinon quittances, clôtures ou chaîne d'audit invérifiables après redémarrage). Voir backend/README.md.`);
   }

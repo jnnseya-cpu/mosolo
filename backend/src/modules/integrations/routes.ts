@@ -27,6 +27,7 @@ const DOCTRINE = [
   'Chiffrement au repos AES-256-GCM avec la clé maîtresse MOSOLO_CONFIG_MASTER_KEY (environnement) ; sans elle, la console refuse toute écriture.',
   'Approbation : le super-administrateur (R26) applique seul, journalisé (décisions du 01/10/2026) ; l’ancien circuit à deux personnes (R26 propose, une personne distincte R26 ou R28 approuve) reste réactivable par MOSOLO_CLES_DEUX_PERSONNES=true.',
   'Garde-fous (24/10/2026) : adresse d’API d’un prestataire limitée à son domaine ; contrôles de signature jamais désactivés depuis la console ; en démonstration publique avec des clés réelles dans l’environnement, paiement, adresse publique et IA ne se changent plus depuis la console.',
+  'Garde-fous (12/12/2026) : authentification renforcée exigée pour définir ou appliquer une valeur ; alerte élevée au Trésor (R17), au coffre (R19) et à la sécurité (R28) à chaque changement d’une variable de paiement ; démonstration publique avec une clé réelle ou une adresse publique : aucune écriture, tous groupes ; adresse de retour sur la même origine que la plateforme ; fichier des clés authentifié (HMAC).',
   'Chaque proposition, décision et essai est journalisé dans la piste d’audit — jamais la valeur.',
   RESOLUTION_RULE,
   'Prise en compte sans redéploiement : les connecteurs de paiement sont reconstruits à chaud ; une configuration invalide ne remplace jamais les connecteurs en service.',
@@ -34,6 +35,8 @@ const DOCTRINE = [
 
 export function registerIntegrationRoutes(app: FastifyInstance, ctx: AppContext): void {
   const svc = ctx.integrations;
+  // Alertes ÉLEVÉES (Trésor R17, coffre R19, sécurité R28) à chaque changement d'une variable de paiement (12/12/2026).
+  svc.brancherAlertes(ctx.alerts);
 
   app.get('/v1/integrations/keys', async (req, reply) => {
     const user = requireUser(req);

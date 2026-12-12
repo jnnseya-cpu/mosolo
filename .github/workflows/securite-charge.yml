@@ -99,13 +99,20 @@ jobs:
           for i in $(seq 1 60); do curl -sf http://localhost:8090/health && break; sleep 1; done
       - uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1
       - name: Scénario « pic de février »
-        run: >-
-          k6 run --summary-export=/tmp/charge-resume.json
-          -e BASE_URL=http://localhost:8090
-          -e PIC_FACTEUR=${{ github.event.inputs.pic_facteur || '20' }}
-          -e VU_MOYEN=${{ github.event.inputs.vu_moyen || '5' }}
-          -e PALIER=1m
-          tools/charge/pic-fevrier.k6.js
+        # Les paramètres saisis passent par des variables d'environnement (jamais interpolés dans le script) et doivent
+        # être des entiers (audit du 12/12/2026).
+        env:
+          ENTREE_PIC_FACTEUR: ${{ github.event.inputs.pic_facteur || '20' }}
+          ENTREE_VU_MOYEN: ${{ github.event.inputs.vu_moyen || '5' }}
+        run: |
+          case "$ENTREE_PIC_FACTEUR" in ''|*[!0-9]*) echo "::error::pic_facteur doit être un entier positif."; exit 1;; esac
+          case "$ENTREE_VU_MOYEN" in ''|*[!0-9]*) echo "::error::vu_moyen doit être un entier positif."; exit 1;; esac
+          k6 run --summary-export=/tmp/charge-resume.json \
+            -e BASE_URL=http://localhost:8090 \
+            -e PIC_FACTEUR="$ENTREE_PIC_FACTEUR" \
+            -e VU_MOYEN="$ENTREE_VU_MOYEN" \
+            -e PALIER=1m \
+            tools/charge/pic-fevrier.k6.js
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
