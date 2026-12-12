@@ -371,6 +371,7 @@ export class BitriPayConnector implements PaymentConnector {
     if (!providerIntentId) throw new WebhookPayloadError('PROVIDER_RESPONSE_INVALID', 'Réponse BitriPay sans id.');
     return {
       providerIntentId,
+      // Sécurité (12/2026) : adresse validée (HTTPS seulement) et refus journalisé par le service avant tout stockage.
       checkoutUrl: pickString(res, 'checkout_url') ?? null,
       qrPayload: pickString(res, 'qr_payload') ?? null,
       sandbox: this.sandbox,
@@ -426,7 +427,9 @@ export class BitriPayConnector implements PaymentConnector {
       if (t !== undefined && (!/^\d{1,12}$/.test(t) || Math.abs(Math.floor(now.getTime() / 1000) - Number(t)) > this.tolerance)) {
         throw new WebhookVerificationError('TIMESTAMP_OUT_OF_WINDOW', `Horodatage Ed25519 hors de la fenêtre de ±${this.tolerance} s.`);
       }
-      const candidates = t !== undefined ? [`${t}.${rawBody}`, rawBody] : [rawBody];
+      // Sécurité (12/2026) : avec un horodatage t, seule « t.<corps brut> » est acceptée (t couvert par la signature) ;
+      // le corps brut seul reste admis UNIQUEMENT sans t (forme antérieure).
+      const candidates = t !== undefined ? [`${t}.${rawBody}`] : [rawBody];
       if (sig.length !== 64 || !candidates.some((m) => edVerify(null, Buffer.from(m, 'utf8'), this.edKey!, sig))) {
         throw new WebhookVerificationError('INVALID_SIGNATURE', 'Signature BitriPay (Ed25519) invalide.');
       }

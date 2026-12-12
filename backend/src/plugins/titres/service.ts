@@ -17,7 +17,7 @@ import { isDemoMode, type User } from '../../core/auth.js';
 import { HOUR_MS, kinshasaDate } from '../../core/clock.js';
 import { canonicalJson, checkChar, hmacSha256Hex, randomCode, safeEqualHex, sha256Hex } from '../../core/crypto.js';
 import { badRequest, conflict, forbidden, notFound, unauthorized, unprocessable } from '../../core/errors.js';
-import { authorize, definePolicy, evaluate, GRANTS, type Resource } from '../../core/policy.js';
+import { assertDistinctPerson, assertNotRelated, authorize, definePolicy, evaluate, GRANTS, type Resource } from '../../core/policy.js';
 import { IdGenerator, InMemoryAppendOnlyRepository, InMemoryRepository } from '../../core/repository.js';
 import { taxpayerRecipient } from '../../modules/identity/recipients.js';
 import type { PaymentChannel } from '../../modules/payments/service.js';
@@ -754,6 +754,8 @@ export class TitresService {
     offline?: { at: string; batchId: string; offlineResult: ControlResult };
     /** Anti-fraude (30/09/2026) : refus décidé avant l'enregistrement (plaque différente, QR fixe d'un pass…). */
     refus?: RefusControle;
+    /** Sécurité (12/2026) : contrôle hors ligne à revoir (jamais VALIDE) — motif. */
+    aRevoir?: string;
   }): { event: VerificationEvent; status?: StatusView; constat?: Constat; fraudCase?: FraudCase } {
     const nowIso = this.ctx.clock.now().toISOString();
     const at = input.offline?.at ?? nowIso;
@@ -792,6 +794,7 @@ export class TitresService {
         reason = reason ?? status.text;
       }
     }
+    if (!refus && input.aRevoir) refus = { reason: `À revoir (contrôle hors ligne) : ${input.aRevoir}` };
     if (refus) reason = refus.reason;
     const result: ControlResult = refus ? 'INVALIDE' : status ? controlResultOf(status.status) : 'INVALIDE';
     const event = this.controls.append({
@@ -800,6 +803,7 @@ export class TitresService {
       controllerId: user.id, ...(input.deviceId ? { deviceId: input.deviceId } : {}), registeredTerminal: this.isRegisteredTerminal(user, input.deviceId), place: input.place, at, offline: !!input.offline,
       ...(input.offline ? { offlineResult: input.offline.offlineResult, batchId: input.offline.batchId } : {}),
       result, displayStatus: status?.status ?? 'INCONNU', ...(reason ? { reason } : {}), consumedUse: consumed,
+      ...(input.aRevoir ? { aRevoir: { motif: input.aRevoir, provenance: 'HORS_LIGNE' as const } } : {}),
       ...(alreadyUsed ? { alreadyUsed } : {}), recordedAt: nowIso,
     });
     if (consumed && c) {
@@ -896,6 +900,8 @@ export class TitresService {
     if (!f) throw notFound('FRAUD_CASE_NOT_FOUND', 'Dossier de fraude inconnu.');
     if (f.status === 'DECIDE') throw conflict('FRAUD_CASE_CLOSED', 'Dossier déjà décidé.');
     if (f.acceptedBy.some((a) => a.controllerId === user.id) || f.detectedBy === user.id) throw forbidden('CONFLICT_OF_INTEREST', 'Une personne intervenue dans le dossier ne l’instruit pas.');
+    // Sécurité (12/2026) : même contrôle par PERSONNE (un autre compte de la même personne est refusé aussi).
+    assertDistinctPerson(user.id, [f.detectedBy, ...f.acceptedBy.map((a) => a.controllerId)].filter(Boolean), 'Une personne intervenue dans le dossier ne l’instruit pas.');
     const out = this.fraudCases.update({ ...f, status: 'EN_INSTRUCTION', investigatorId: user.id });
     this.ctx.audit.append({ actor: this.actor(user), action: 'titres.fraude.instruction', resourceType: 'fraud_case', resourceId: id, details: {} });
     return out;
@@ -912,7 +918,9 @@ export class TitresService {
     authorize(user, 'titres:fraude.decider', f.credentialId ? { entity: this.credentials.get(f.credentialId)?.entity } : {});
     if (f.status === 'DECIDE') throw conflict('FRAUD_CASE_CLOSED', 'Dossier déjà décidé.');
     if (!f.investigatorId) throw conflict('INSTRUCTION_REQUIRED', 'Instruction préalable par un enquêteur anti-fraude requise.');
-    if ([f.investigatorId, f.detectedBy, ...f.acceptedBy.map((a) => a.controllerId)].includes(user.id)) throw forbidden('SEPARATION_OF_DUTIES', 'Le décideur est distinct de l’enquêteur, du détecteur et des agents mis en cause.');
+    // Sécurité (12/2026) : séparation appréciée par PERSONNE (comptes d'une même personne compris), et aucun lien avec le titulaire.
+    assertDistinctPerson(user.id, [f.investigatorId, f.detectedBy, ...f.acceptedBy.map((a) => a.controllerId)].filter(Boolean), 'Le décideur est distinct de l’enquêteur, du détecteur et des agents mis en cause.');
+    assertNotRelated(user, f.credentialId ? this.credentials.get(f.credentialId)?.holderTaxpayerId : undefined, 'Conflit d’intérêts : le décideur est lié au titulaire du titre.');
     if (input.motif.trim().length < 20) throw badRequest('MOTIF_REQUIRED', 'Motif de la décision : 20 caractères au moins.');
     const c = f.credentialId ? this.credentials.get(f.credentialId) : undefined;
     const chain = this.fraudChain(user, id);
@@ -1136,7 +1144,7 @@ export class TitresService {
     const oldestOpenPack = inForceAtSync ?? packs[0];
     const floor = createdAt - OFFLINE_MAX_AGE_MS;
     const lowerBound = Math.max(oldestOpenPack ?? floor, floor) - 5 * MIN;
-    const results: { opId: string; controlId?: string; offlineResult: ControlResult; reconfirmed?: ControlResult; divergent?: boolean; alreadyUsed?: unknown; constatId?: string; rejected?: string }[] = [];
+    const results: { opId: string; controlId?: string; offlineResult: ControlResult; reconfirmed?: ControlResult; divergent?: boolean; alreadyUsed?: unknown; constatId?: string; rejected?: string; aRevoir?: string }[] = [];
     const ops = [...batch.controls].sort((a, b) => a.controlledAt.localeCompare(b.controlledAt));
     for (const op of ops) {
       const at = new Date(op.controlledAt).getTime();
@@ -1151,13 +1159,16 @@ export class TitresService {
       // Même résolveur qu'en ligne, à l'instant du contrôle (QR dynamique vérifié sur sa fenêtre de 30 s).
       const res = this.resolveControl({ ...(op.plate ? { plate: op.plate } : { presented: op.token }), ...(op.module ? { module: op.module } : {}) }, at);
       const refus = this.antiFraude(res, op.observedPlate, false);
+      // Sécurité (12/2026) : ce que le serveur ne peut pas confirmer hors ligne n'est jamais VALIDE (à revoir).
+      const aRevoir = this.offlineReview(user, op, res);
       const r = this.recordControl(user, {
-        ...res, place: op.place, deviceId: device.id, ...(refus ? { refus } : {}),
+        ...res, place: op.place, deviceId: device.id, ...(refus ? { refus } : {}), ...(aRevoir ? { aRevoir } : {}),
         offline: { at: new Date(at).toISOString(), batchId: batch.batchId, offlineResult: op.offlineResult },
       });
       results.push({
         opId: op.opId, controlId: r.event.id, offlineResult: op.offlineResult, reconfirmed: r.event.result, divergent: r.event.result !== op.offlineResult,
         ...(r.event.alreadyUsed ? { alreadyUsed: r.event.alreadyUsed } : {}), ...(r.constat ? { constatId: r.constat.id } : {}),
+        ...(r.event.aRevoir ? { aRevoir: r.event.aRevoir.motif } : {}),
       });
     }
     const result = {
@@ -1168,6 +1179,20 @@ export class TitresService {
     this.deviceSyncedAt.set(device.id, Math.max(syncedAt ?? 0, createdAt));
     this.ctx.audit.append({ actor: { kind: 'device', id: device.id }, action: 'titres.offline_batch.synced', resourceType: 'control_batch', resourceId: batch.batchId, details: { controls: results.length, divergences: result.divergences, agentId: user.id } });
     return result;
+  }
+
+  /**
+   * Sécurité (12/2026) : motif « à revoir » d'un contrôle hors ligne que le serveur ne peut pas confirmer :
+   *  (a) QR animé (MD1) : sa fenêtre de 30 s serait vérifiée à l'heure DÉCLARÉE par le terminal (rejeu possible) ;
+   *  (b) titre lié à une plaque sans plaque lue sur le véhicule ;
+   *  (c) commune du contrôle hors du territoire de l'agent, quand il en a un.
+   */
+  private offlineReview(user: User, op: { token?: string | undefined; observedPlate?: string | undefined; place: { commune?: string | undefined } }, res: { credential?: Credential; method: ControlMethod }): string | undefined {
+    const motifs: string[] = [];
+    if (op.token?.trim().startsWith('MD1.')) motifs.push('QR animé présenté hors ligne : sa validité dépend de l’heure déclarée par le terminal');
+    if (res.credential?.subject.plate && res.method !== 'PLAQUE' && !op.observedPlate?.trim()) motifs.push('plaque non lue (titre lié à une plaque)');
+    if (user.territory?.length && op.place.commune && !user.territory.includes(op.place.commune)) motifs.push(`commune ${op.place.commune} hors du territoire de l’agent`);
+    return motifs.length ? motifs.join(' ; ') : undefined;
   }
 
   // ------------------------------------------------------------------ Décisions humaines (motif obligatoire)
@@ -1248,7 +1273,9 @@ export class TitresService {
     const k = this.constats.get(id);
     if (!k) throw notFound('CONSTAT_NOT_FOUND', `Constat inconnu : ${id}`);
     authorize(user, 'titres:decide', { entity: k.entity });
-    if (k.controllerId === user.id) throw forbidden('SEPARATION_OF_DUTIES', 'Le contrôleur auteur du constat ne peut pas en décider.');
+    // Sécurité (12/2026) : séparation par PERSONNE et aucun lien avec le titulaire du titre (ou le titulaire désigné).
+    assertDistinctPerson(user.id, [k.controllerId], 'Le contrôleur auteur du constat ne peut pas en décider.');
+    assertNotRelated(user, (k.credentialId ? this.credentials.get(k.credentialId)?.holderTaxpayerId : undefined) ?? input.holderTaxpayerId, 'Conflit d’intérêts : le décideur est lié au titulaire concerné par le constat.');
     if (k.status !== 'OUVERT') throw conflict('CONSTAT_ALREADY_DECIDED', `Constat déjà ${k.status}.`);
     if (input.motif.trim().length < 5) throw badRequest('MOTIF_REQUIRED', 'Motif obligatoire.');
     const penalty = input.outcome === 'RETENU' ? this.liquidatePenalty(user, k, input) : undefined;

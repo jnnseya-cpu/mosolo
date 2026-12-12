@@ -10,7 +10,7 @@ import type { User } from '../../core/auth.js';
 import { canonicalJson, sha256Hex } from '../../core/crypto.js';
 import { badRequest, conflict, notFound, unprocessable } from '../../core/errors.js';
 import { assertDistinctPerson, assertNotRelated, authorize } from '../../core/policy.js';
-import { recordReductionGranted } from '../../modules/assessment/reductions.js';
+import { recordReductionGranted, replacementChain } from '../../modules/assessment/reductions.js';
 import { IdGenerator, InMemoryRepository } from '../../core/repository.js';
 import type { AssessmentTrace } from '../../modules/assessment/service.js';
 import { PAYABLE_STATUSES } from '../../modules/assessment/service.js';
@@ -384,6 +384,14 @@ export class DeclarationService {
       const threshold = DOWNWARD_CORRECTION_FOUR_EYES_THRESHOLD[from.currency];
       if (!threshold) why.push(`aucun seuil paramétré en ${from.currency}`);
       else if (from.subtract(to).compare(Money.of(threshold, from.currency)) > 0) why.push(`baisse de ${from.subtract(to).toDecimalString()} ${from.currency} > seuil ${threshold}`);
+      else {
+        // Sécurité (12/2026) : seuil apprécié sur l'obligation ORIGINALE de la chaîne de rectifications, baisses cumulées
+        // (comme remissionHeadroom) — des corrections successives sous le seuil n'échappent plus aux quatre yeux.
+        const origin = Money.fromJSON(replacementChain((x) => this.d.ctx.assessment.obligations.get(x), ob.id)[0]!.amount);
+        if (origin.currency === to.currency && origin.subtract(to).compare(Money.of(threshold, from.currency)) > 0) {
+          why.push(`baisse cumulée de ${origin.subtract(to).toDecimalString()} ${from.currency} depuis l’obligation d’origine (${origin.toDecimalString()}) > seuil ${threshold}`);
+        }
+      }
       if (decl.verificationRequired) why.push('élément vérifié abaissé');
     }
     let approvers = [user.id];

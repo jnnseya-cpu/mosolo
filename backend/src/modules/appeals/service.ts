@@ -309,6 +309,8 @@ export class AppealService {
     authorize(user, 'appeal.decide');
     const appeal = this.get(id);
     if (appeal.suspensiveEffect?.status !== 'DEMANDE') throw conflict('SUSPENSIVE_EFFECT_NOT_REQUESTED', 'Aucune demande d’effet suspensif en attente.');
+    // Sécurité (12/2026) : comme l'instruction, aucune décision au profit d'un contribuable lié au décideur.
+    assertNotRelated(user, appeal.taxpayerId, 'Conflit d’intérêts : l’autorité de décision est liée au contribuable réclamant.');
     const now = this.clock.now().toISOString();
     const status: SuspensiveStatus = input.granted ? 'ACCORDE' : 'REFUSE';
     const updated = this.appeals.update({
@@ -449,7 +451,8 @@ export class AppealService {
     assertDistinctPerson(user.id, appeal.instructorId ? [appeal.instructorId] : [], "L'autorité de décision doit être distincte de l'agent instructeur.");
     const obligation = this.assessment.get(appeal.obligationId);
     // Le décideur est aussi distinct de l'auteur de la liquidation contestée (module 37, contrôle C1).
-    if (obligation.createdBy === user.id) throw forbidden('SEPARATION_OF_DUTIES', "L'autorité de décision doit être distincte de l'auteur de la liquidation contestée.");
+    // Sécurité (12/2026) : comparaison par PERSONNE (comptes d'une même personne compris), plus seulement par compte.
+    assertDistinctPerson(user.id, obligation.createdBy ? [obligation.createdBy] : [], "L'autorité de décision doit être distincte de l'auteur de la liquidation contestée.");
     assertNotRelated(user, appeal.taxpayerId, 'Conflit d’intérêts : l’autorité de décision est liée au contribuable réclamant.');
     const actor = { kind: 'user' as const, id: user.id, roles: user.roles };
     const now = this.clock.now().toISOString();

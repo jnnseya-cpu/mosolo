@@ -8,6 +8,7 @@
  * démonstration marquées [EXEMPLE], montrées à part des chiffres calculés, jamais à leur place.
  */
 import { BRAND_CSS, brandFooterHtml, brandHeaderHtml } from '../../core/brand.js';
+import { neutraliserCelluleCsv } from '../pilotage/exports.js';
 import type { MoneyJSON, RevenueLadderLevel } from '@mosolo/shared';
 import { ROLES } from '@mosolo/shared';
 import type { User } from '../../core/auth.js';
@@ -35,6 +36,11 @@ interface Plan {
 }
 
 export interface NoteHebdo { id: string; userId: string; semaine: { code: string; lundi: string; dimanche: string }; produiteLe: string; produitePar: string; version: number; sha256: string; contenu: ReturnType<Vues['contenuNote']> }
+
+/** Échappement HTML (sécurité 12/2026 : partagé avec la note du lundi imprimable, toutes valeurs interpolées). */
+export function echapperHtml(x: unknown): string {
+  return String(x ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+}
 
 const pct = (num: number, den: number) => (den > 0 ? ((Math.round((num * 1000) / den) / 10).toFixed(1)) : null);
 const moneyCdf = (v: bigint | number | string) => ({ amount: typeof v === 'bigint' ? `${v}.00` : Number(v).toFixed(2), currency: 'CDF' as const });
@@ -759,12 +765,13 @@ export class Vues {
   }
 
   exportCsv(rows: Chiffre[]): string {
-    const esc = (x: string) => { const s = /^[=+\-@]/.test(x) ? `'${x}` : x; return /[";\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    // Sécurité (12/2026) : même neutralisation que toCsv (tabulation et retour chariot compris ; nombres purs exemptés).
+    const esc = (x: string) => { const s = neutraliserCelluleCsv(x); return /[";\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
     return [COLONNES_EXPORT.join(';'), ...rows.map((r) => ligneExport(r).map(esc).join(';'))].join('\n');
   }
 
   exportHtml(titre: string, rows: Chiffre[], extra = ''): string {
-    const h = (x: string) => x.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
+    const h = echapperHtml;
     const lignes = rows.map((r) => `<tr class="${r.estimation ? 'estimation' : ''}${r.exemple ? ' exemple' : ''}">${ligneExport(r).map((c) => `<td>${h(c)}</td>`).join('')}</tr>`).join('');
     return `<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>${h(titre)}</title><style>body{font-family:sans-serif;font-size:12px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #999;padding:3px}.estimation td{font-style:italic;background:#fff7e0}.exemple td{border-style:dashed;color:#555}${BRAND_CSS}</style></head><body>${brandHeaderHtml('Postes de décision')}<h1>${h(titre)}</h1><p>Chaque chiffre conserve son état, sa date de production et son taux de conversion (§ 27.10). Les estimations sont en italique ; les illustrations ${EXEMPLE} sont en pointillés.</p>${extra}<table><thead><tr>${COLONNES_EXPORT.map((c) => `<th>${c}</th>`).join('')}</tr></thead><tbody>${lignes}</tbody></table><p>${h(PIED_POSTES)}</p>${brandFooterHtml()}</body></html>`;
   }

@@ -228,6 +228,7 @@ export class KodaConnector implements PaymentConnector {
     const providerIntentId = pickString(res, 'intent_id', 'id', 'intent.id');
     if (!providerIntentId) throw new WebhookPayloadError('PROVIDER_RESPONSE_INVALID', 'Réponse KODA sans intent_id.');
     // `client_secret` n'est ni conservé ni renvoyé : MOSOLO n'expose aucun secret prestataire au navigateur.
+    // Sécurité (12/2026) : adresse validée (HTTPS seulement) et refus journalisé par le service avant tout stockage.
     return { providerIntentId, checkoutUrl: pickString(res, 'checkout_url') ?? null, qrPayload: null, sandbox: this.sandbox };
   }
 

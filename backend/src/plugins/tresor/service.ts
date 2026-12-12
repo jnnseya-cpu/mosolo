@@ -24,6 +24,7 @@ import type { PaymentOrder, UnappliedPayment } from '../../modules/payments/serv
 import type { Receipt, ReceiptDecision } from '../../modules/receipts/service.js';
 import type { LedgerEntry } from '../../modules/treasury/ledger.js';
 import type { ExceptionStatus, ExceptionType, ReconciliationException } from '../../modules/treasury/service.js';
+import { neutraliserCelluleCsv } from '../pilotage/exports.js';
 import type { MatchingService } from './appariement.js';
 import type { PointContractsService } from './points-contrats.js';
 
@@ -1422,7 +1423,8 @@ export class TresorService {
     let body: string;
     if (q.format === 'csv') {
       const head = ['date', 'piece', 'reference_paiement', 'quittance', 'code_imputation', 'code_demo', 'version_nomenclature', 'compte_debit', 'compte_credit', 'montant', 'devise', 'jour_cloture', 'empreinte_ecriture'];
-      const esc = (v: unknown) => { const s = String(v); return /[;"\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+      // Sécurité (12/2026) : cellules neutralisées contre l'injection de formules (même règle que toCsv).
+      const esc = (v: unknown) => { const s = neutraliserCelluleCsv(String(v)); return /[;"\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
       body = [head.join(';'), ...rows.map((r) => [r.date, r.piece, r.paymentReference, r.receiptNumber, r.imputationCode, r.demoCode ? 'OUI' : 'NON', r.nomenclatureVersion, r.debitAccount, r.creditAccount, r.amount, r.currency, r.dayClosed ? 'OUI' : 'NON', r.ledgerHash].map(esc).join(';'))].join('\n') + '\n';
     } else {
       body = canonicalJson(rows);

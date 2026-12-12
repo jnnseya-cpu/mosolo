@@ -12,7 +12,7 @@ import { actorOf } from '../../core/audit.js';
 import type { User } from '../../core/auth.js';
 import { canonicalJson, sha256Hex } from '../../core/crypto.js';
 import { assertDistinctPerson, authorize } from '../../core/policy.js';
-import { conflict, forbidden, notFound } from '../../core/errors.js';
+import { conflict, notFound } from '../../core/errors.js';
 import { IdGenerator, InMemoryAppendOnlyRepository, InMemoryRepository } from '../../core/repository.js';
 import { P } from './policies.js';
 import { kinshasaDay } from '../../core/clock.js';
@@ -237,7 +237,7 @@ export class CalcuService {
     const r = this.reports.get(reportId);
     if (!r) throw notFound('CALCU_REPORT_NOT_FOUND', `Rapport inconnu : ${reportId}`);
     if (r.status === 'CLOS') throw conflict('REPORT_CLOSED', 'Dossier déjà clos.');
-    if (r.freeze?.by === user.id) throw forbidden('SEPARATION_OF_DUTIES', 'La clôture d’un dossier gelé revient à une autre personne que celle qui l’a gelé.');
+    if (r.freeze?.by) assertDistinctPerson(user.id, [r.freeze.by], 'La clôture d’un dossier gelé revient à une autre personne que celle qui l’a gelé.');
     const saved = this.reports.update({ ...r, status: 'CLOS', closure: { by: user.id, at: this.ctx.clock.now().toISOString(), reason } });
     this.ctx.audit.append({ actor: actorOf(user), action: 'calcu.report.closed', resourceType: 'calcu_report', resourceId: reportId, details: { reason } });
     return saved;

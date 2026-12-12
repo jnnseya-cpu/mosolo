@@ -88,6 +88,12 @@ export interface DistributionKey {
    * déclenche l'exécution AUTOMATIQUE des deux flux (décision du maître d'ouvrage du 27/09/2026).
    */
   convention?: SettlementConvention;
+  /**
+   * Sécurité (12/2026) : remplacement de la convention d'une clé ACTIVE PROPOSÉ, en attente de la décision d'une autre
+   * personne (distincte du proposant et de celle qui a activé la clé). Tant qu'il est en attente, l'exécution automatique
+   * de la clé est suspendue : aucun versement, ni vers les anciens comptes, ni vers les nouveaux.
+   */
+  pendingConvention?: SettlementConvention;
 }
 
 /** Périodicité d'exécution fixée par la convention tripartite ; « quotidienne » = chaque jour après le rapprochement. */
@@ -873,9 +879,46 @@ export class RepartitionService implements RepartitionGate {
     if (input.beneficiaries.some((b) => b.flow === 'FLUX_2' && f1.has(b.alias))) throw unprocessable('COMPTE_COMMUN_AUX_FLUX', 'Un même compte bénéficiaire ne peut recevoir les deux flux.');
     if (!flows.has('FLUX_1') || !flows.has('FLUX_2')) throw unprocessable('BENEFICIAIRES_INCOMPLETS', 'La convention désigne un compte verrouillé pour chacun des deux flux.');
     const convention: SettlementConvention = { ...input, recordedBy: user.id, recordedAt: this.now() };
+    if (k.status === 'ACTIVE' && k.convention) {
+      // Clé ACTIVE : remplacer les comptes bénéficiaires d'une exécution automatique exige une seconde personne.
+      if (k.pendingConvention) throw conflict('CONVENTION_EN_ATTENTE', `Un remplacement de convention (${k.pendingConvention.reference}) attend déjà une décision.`);
+      const pending = this.keys.update({ ...k, pendingConvention: convention, history: this.history(k, user.id, 'CONVENTION_REMPLACEMENT_PROPOSE', `${input.reference} — ${input.bank}, périodicité ${input.periodicite.toLowerCase()}`) });
+      this.ctx.audit.append({ actor: actorOf(user), action: 'repartition.convention.replacement_proposed', resourceType: 'repartition_key', resourceId: k.id, details: { reference: input.reference, bank: input.bank, periodicite: input.periodicite, documentSha256: input.documentSha256, beneficiaries: input.beneficiaries, current: k.convention.reference } });
+      this.ctx.alerts.raise({ type: 'REPARTITION_CONVENTION_EN_ATTENTE', severity: 'HIGH', source: 'repartition', detail: `Remplacement de la convention ${k.convention.reference} par ${input.reference} proposé par ${user.id} : exécution automatique suspendue jusqu’à la décision d’une autre personne.`, context: { keyId: k.id }, notifyRoles: ['R22', 'R17', 'R05'] });
+      return pending;
+    }
     const out = this.keys.update({ ...k, convention, history: this.history(k, user.id, k.convention ? 'CONVENTION_REMPLACEE' : 'CONVENTION_ENREGISTREE', `${input.reference} — ${input.bank}, périodicité ${input.periodicite.toLowerCase()}`) });
     this.ctx.audit.append({ actor: actorOf(user), action: 'repartition.convention.recorded', resourceType: 'repartition_key', resourceId: k.id, details: { reference: input.reference, bank: input.bank, periodicite: input.periodicite, documentSha256: input.documentSha256, beneficiaries: input.beneficiaries } });
     this.ctx.alerts.raise({ type: 'REPARTITION_CONVENTION', severity: 'HIGH', source: 'repartition', detail: `Convention tripartite ${input.reference} enregistrée par ${user.id} (périodicité ${input.periodicite.toLowerCase()}).`, context: { keyId: k.id }, notifyRoles: ['R22', 'R17'] });
+    return out;
+  }
+
+  /**
+   * Décision sur un remplacement de convention PROPOSÉ (clé ACTIVE) : par une personne distincte du proposant et de
+   * celle qui a décidé l'activation de la clé. Approuvé : la nouvelle convention s'applique ; refusé : l'ancienne
+   * reste. Dans les deux cas l'exécution automatique reprend.
+   */
+  decideConvention(user: User, id: string, input: { approve: boolean; motif: string }): DistributionKey {
+    authorize(user, 'repartition:activation.decide');
+    const k = this.requireKey(id);
+    const p = k.pendingConvention;
+    if (!p) throw conflict('AUCUNE_CONVENTION_PROPOSEE', 'Aucun remplacement de convention en attente de décision.');
+    assertDistinctPerson(user.id, [p.recordedBy, k.decision?.approve ? k.decision.by : ''].filter(Boolean),
+      'Deux personnes : le remplacement de la convention est décidé par une personne distincte du proposant et de celle qui a activé la clé.');
+    const { pendingConvention: _p, ...rest } = k;
+    if (!input.approve) {
+      const out = this.keys.update({ ...rest, history: this.history(k, user.id, 'CONVENTION_REMPLACEMENT_REFUSE', input.motif) });
+      this.ctx.audit.append({ actor: actorOf(user), action: 'repartition.convention.replacement_rejected', resourceType: 'repartition_key', resourceId: k.id, details: { reference: p.reference, proposedBy: p.recordedBy, motif: input.motif } });
+      return out;
+    }
+    // Contrôles rejoués : les comptes du coffre ont pu changer depuis la proposition.
+    for (const b of p.beneficiaries) {
+      const acc = this.ctx.vault.current(b.alias);
+      if (!acc || acc.currency !== b.currency) throw unprocessable('UNKNOWN_BENEFICIARY_ALIAS', `Compte verrouillé ${b.alias} absent du coffre ou dans une autre devise.`);
+    }
+    const out = this.keys.update({ ...rest, convention: p, history: this.history(k, user.id, 'CONVENTION_REMPLACEE', `${p.reference} — proposée par ${p.recordedBy}, approuvée : ${input.motif}`) });
+    this.ctx.audit.append({ actor: actorOf(user), action: 'repartition.convention.recorded', resourceType: 'repartition_key', resourceId: k.id, details: { reference: p.reference, bank: p.bank, periodicite: p.periodicite, documentSha256: p.documentSha256, beneficiaries: p.beneficiaries, proposedBy: p.recordedBy, approvedBy: user.id, motif: input.motif } });
+    this.ctx.alerts.raise({ type: 'REPARTITION_CONVENTION', severity: 'HIGH', source: 'repartition', detail: `Convention tripartite ${p.reference} (proposée par ${p.recordedBy}) approuvée par ${user.id}.`, context: { keyId: k.id }, notifyRoles: ['R22', 'R17'] });
     return out;
   }
 
@@ -905,6 +948,7 @@ export class RepartitionService implements RepartitionGate {
       mode: k.status === 'ACTIVE' && k.convention ? 'EXECUTION_AUTOMATIQUE' as const : k.status === 'ACTIVE' ? 'PROPOSITION_QUATRE_YEUX' as const : 'SIMULATION_QUOTIDIENNE' as const,
       periodicite: k.convention?.periodicite ?? null,
       convention: k.convention ? { ...k.convention } : null,
+      pendingConvention: k.pendingConvention ? { ...k.pendingConvention } : null,
       missing, lastRun: last,
       simulations: this.simulations.all().slice(-30).reverse(),
       rule: k.status === 'ACTIVE' && k.convention
@@ -956,6 +1000,12 @@ export class RepartitionService implements RepartitionGate {
     }
     if (!k.convention) {
       skipped.push({ reason: 'CONVENTION_REQUISE' });
+      return record('AUCUN');
+    }
+    if (k.pendingConvention) {
+      // Remplacement de convention en attente : aucun versement automatique (ni anciens, ni nouveaux comptes).
+      skipped.push({ reason: 'CONVENTION_EN_ATTENTE' });
+      this.ctx.alerts.raise({ type: 'REPARTITION_CONVENTION_EN_ATTENTE', severity: 'HIGH', source: 'repartition', detail: `Exécution automatique suspendue : remplacement de la convention ${k.convention.reference} par ${k.pendingConvention.reference} en attente de décision.`, context: { keyId: k.id }, notifyRoles: ['R22', 'R17'] });
       return record('AUCUN');
     }
     const tresor = this.tresor();
@@ -1048,6 +1098,7 @@ export class RepartitionService implements RepartitionGate {
     const flow = r.flow as FlowCode;
     const k = this.key();
     if (k.status !== 'ACTIVE') throw unprocessable('ACTE_REQUIS', `Clé de répartition au statut ${k.status} : aucun décaissement.`, { status: k.status });
+    if (k.pendingConvention) throw conflict('CONVENTION_EN_ATTENTE', `Remplacement de la convention (${k.pendingConvention.reference}) en attente de décision : aucun décaissement tant qu’il n’est pas tranché.`);
     const d = this.distributions.get(r.distributionId);
     if (!d) throw notFound('REPARTITION_INCONNUE', `Répartition inconnue : ${r.distributionId}`);
     if (k.version !== d.keyVersion) throw conflict('CLE_MODIFIEE', `La répartition ${d.id} a été arrêtée sous la version ${d.keyVersion} de la clé.`);

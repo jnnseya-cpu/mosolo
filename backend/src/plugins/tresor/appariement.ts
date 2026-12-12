@@ -71,7 +71,16 @@ export interface MatchProposal {
   decidedBy?: string;
   decidedAt?: string;
   decisionMotif?: string;
-  result?: { receiptNumber: string; ledgerEntryId: string; ecartChange?: MoneyJSON };
+  result?: { receiptNumber: string; ledgerEntryId: string; ecartChange?: MoneyJSON } | Record<string, unknown>;
+  /**
+   * Sécurité (12/2026) : fichier de détail d'un crédit groupé transmis après le relevé. Il n'est plus appliqué par la
+   * personne qui le saisit : il devient une PROPOSITION, appliquée seulement sur décision d'une autre personne.
+   */
+  kind?: 'DETAIL_PRESTATAIRE';
+  details?: { paymentReference: string; amount: MoneyJSON }[];
+  detailFileSha256?: string;
+  /** Prestataire émetteur du crédit groupé, quand il est connu : chaque ordre détaillé doit en provenir. */
+  provider?: string;
 }
 
 /** Distance d'édition (Damerau restreinte : une transposition compte pour une erreur). */
@@ -162,24 +171,64 @@ export class MatchingService {
   }
 
   /**
-   * Fichier de détail reçu APRÈS le relevé : sur un crédit orphelin (ou un écart de crédit groupé) encore ouvert,
-   * appariement automatique si tout est exact (exception résolue par le système, référence du fichier) ; sinon refus
-   * motivé, l'exception reste dans sa file.
+   * Fichier de détail reçu APRÈS le relevé : sur un crédit orphelin (ou un écart de crédit groupé) encore ouvert, le
+   * découpage est contrôlé (tout doit être exact) puis PROPOSÉ ; refus motivé sinon, l'exception reste dans sa file.
+   * Sécurité (12/2026) : le fichier est saisi par une personne, il n'est donc plus appliqué par elle seule — l'application
+   * (ordres RAPPROCHÉS, quittances DÉFINITIVES) exige la décision d'une autre personne (circuit `decide`, quatre yeux).
    */
-  attachDetail(user: User, exceptionId: string, input: { details: { paymentReference: string; amount: MoneyJSON }[]; detailFileSha256: string }) {
+  attachDetail(user: User, exceptionId: string, input: { details: { paymentReference: string; amount: MoneyJSON }[]; detailFileSha256: string; provider?: string }): MatchProposal {
     authorize(user, 'tresor:matching.propose');
     const e = this.ctx.treasury.openStatementExceptions((x) => x.id === exceptionId)[0];
     if (!e || !e.line) throw notFound('EXCEPTION_NOT_FOUND', `Exception de relevé ouverte inconnue : ${exceptionId}`);
     if (e.type !== 'ORPHAN_CREDIT' && e.type !== 'CREDIT_GROUPE_ECART') throw unprocessable('NOT_A_GROUPED_CREDIT', `L'exception ${e.id} (${e.type}) n'est pas un crédit non identifié : aucun fichier de détail à rattacher.`);
+    if (this.proposals.findOne((p) => p.status === 'PROPOSEE' && p.exceptionId === e.id)) {
+      throw conflict('MATCH_ALREADY_PROPOSED', 'Un appariement attend déjà confirmation pour cette exception.');
+    }
     const line: StatementLine = { ...e.line, details: input.details, detailFileSha256: input.detailFileSha256 };
-    const r = this.checkGrouped(line);
+    const r = this.checkDetail(line, input.provider);
     const actor = actorOf(user);
     if (!r.ok) {
       this.ctx.audit.append({ actor, action: 'reconciliation.grouped_credit.rejected', resourceType: 'reconciliation_exception', resourceId: e.id, outcome: 'FAILURE', details: { detail: r.detail, detailFileSha256: input.detailFileSha256 } });
       throw unprocessable('GROUPED_CREDIT_MISMATCH', `${r.detail} Aucun appariement : l'exception reste dans sa file.`);
     }
+    const p = this.proposals.insert({
+      id: this.ids.next('APP'), kind: 'DETAIL_PRESTATAIRE', exceptionId: e.id, ...(e.statementId ? { statementId: e.statementId } : {}),
+      paymentReference: e.line.paymentReference, score: 100, factors: [], details: input.details, detailFileSha256: input.detailFileSha256,
+      ...(input.provider ? { provider: input.provider } : {}),
+      motif: `Crédit groupé découpé par le fichier de détail du prestataire (${r.orders.length} paiement(s)), transmis par ${user.id} : application soumise à la décision d’une autre personne.`,
+      status: 'PROPOSEE', proposedBy: user.id, proposedAt: this.now(),
+    });
+    this.ctx.audit.append({ actor, action: 'reconciliation.grouped_credit.proposed', resourceType: 'match_proposal', resourceId: p.id, details: { exceptionId: e.id, count: r.orders.length, detailFileSha256: input.detailFileSha256, provider: input.provider ?? null } });
+    return p;
+  }
+
+  /**
+   * Contrôle d'un fichier de détail saisi : exactitude (checkGrouped) et, en plus, un seul prestataire — celui du crédit
+   * groupé quand il est connu — pour tous les ordres détaillés (un crédit groupé vient d'un prestataire).
+   */
+  private checkDetail(line: StatementLine, provider?: string): { ok: true; orders: PaymentOrder[] } | { ok: false; detail: string } {
+    const r = this.checkGrouped(line);
+    if (!r.ok) return r;
+    const providers = new Set(r.orders.map((o) => o.provider).filter((x): x is string => !!x));
+    if (provider) {
+      const other = r.orders.find((o) => o.provider !== provider);
+      if (other) return { ok: false, detail: `Détail ${other.paymentReference} confirmé par ${other.provider ?? 'un prestataire inconnu'}, crédit groupé du prestataire ${provider}.` };
+    } else if (providers.size > 1) {
+      return { ok: false, detail: `Le fichier de détail mêle plusieurs prestataires (${[...providers].join(', ')}) : un crédit groupé vient d’un seul prestataire.` };
+    }
+    return r;
+  }
+
+  /** Application d'un fichier de détail PROPOSÉ, décidée par une autre personne (contrôles rejoués). */
+  private applyDetailProposal(user: User, p: MatchProposal, motif: string) {
+    const e = this.ctx.treasury.openStatementExceptions((x) => x.id === p.exceptionId)[0];
+    if (!e || !e.line) throw conflict('EXCEPTION_NO_LONGER_OPEN', `L'exception ${p.exceptionId} n'est plus ouverte.`);
+    const line: StatementLine = { ...e.line, details: p.details ?? [], ...(p.detailFileSha256 ? { detailFileSha256: p.detailFileSha256 } : {}) };
+    const r = this.checkDetail(line, p.provider);
+    if (!r.ok) throw conflict('MATCH_NO_LONGER_ELIGIBLE', `Le fichier de détail n’est plus applicable : ${r.detail}`);
+    const actor = actorOf(user);
     const out = this.applyGrouped(line, r.orders, actor);
-    this.ctx.treasury.resolveExceptions([e.id], { resolvedBy: GROUPED_AUTO_ACTOR, reference: `DETAIL-${input.detailFileSha256.slice(0, 12)}`, motif: `Crédit groupé découpé par le fichier de détail du prestataire (${r.orders.length} paiement(s)), transmis par ${user.id}.` }, actor);
+    this.ctx.treasury.resolveExceptions([e.id], { resolvedBy: user.id, reference: `DETAIL-${(p.detailFileSha256 ?? '').slice(0, 12)}`, motif: `Crédit groupé découpé par le fichier de détail du prestataire (${r.orders.length} paiement(s)), transmis par ${p.proposedBy}, appliqué sur décision : ${motif}` }, actor);
     return out;
   }
 
@@ -286,6 +335,12 @@ export class MatchingService {
     if (!input.approve) {
       const r = this.proposals.update({ ...p, status: 'REJETEE', decidedBy: user.id, decidedAt: at, decisionMotif: input.motif });
       this.ctx.audit.append({ actor: actorOf(user), action: 'reconciliation.match.rejected', resourceType: 'match_proposal', resourceId: id, details: { proposedBy: p.proposedBy, motif: input.motif } });
+      return r;
+    }
+    if (p.kind === 'DETAIL_PRESTATAIRE') {
+      const out = this.applyDetailProposal(user, p, input.motif);
+      const r = this.proposals.update({ ...p, status: 'CONFIRMEE', decidedBy: user.id, decidedAt: at, decisionMotif: input.motif, result: out });
+      this.ctx.audit.append({ actor: actorOf(user), action: 'reconciliation.grouped_credit.confirmed', resourceType: 'match_proposal', resourceId: id, details: { proposedBy: p.proposedBy, exceptionId: p.exceptionId, detailFileSha256: p.detailFileSha256 ?? null } });
       return r;
     }
     // Contrôles rejoués : l'exception et le paiement ont pu changer depuis la proposition.

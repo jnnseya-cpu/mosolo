@@ -23,7 +23,7 @@ import type { VaultService } from '../vault/service.js';
 import { signedCallbackHeaders, DEFAULT_KEY_ID, NonceStore, isValidNonce, signCallback, verifyCallbackSignature, type ProviderKey } from './callback-signing.js';
 import { ProviderHttpError } from './connectors/http-client.js';
 import type { ConnectorRegistry } from './connectors/registry.js';
-import { CONNECTOR_IDS } from './connectors/types.js';
+import { CONNECTOR_IDS, safeCheckoutUrl } from './connectors/types.js';
 import { classifyResolution } from './connectors/bitripay.js';
 import { randomUUID } from 'node:crypto';
 import {
@@ -611,9 +611,18 @@ export class PaymentService {
         if (e instanceof ApiError) throw e;
         throw new ProviderHttpError(connector.id, e instanceof Error ? e.name : 'erreur');
       }
+      // Sécurité (12/2026) : adresse de paiement validée avant stockage (HTTPS, ou page simulée en bac à sable) ;
+      // sinon null et refus journalisé.
+      const checkoutUrl = safeCheckoutUrl(intent.checkoutUrl, { sandbox: intent.sandbox });
+      if (intent.checkoutUrl && !checkoutUrl) {
+        this.audit.append({
+          actor: { kind: 'provider', id: connector.id }, action: 'payment.provider_checkout_url.rejected', resourceType: 'obligation', resourceId: obligationId,
+          outcome: 'FAILURE', details: { provider: connector.id, paymentReference: draft.paymentReference, reason: 'URL_NON_HTTPS' },
+        });
+      }
       return this.commitOrder(user, {
         ...draft, id, provider: connector.id, providerIntentId: intent.providerIntentId,
-        providerCheckoutUrl: intent.checkoutUrl, providerQrPayload: intent.qrPayload, providerSandbox: intent.sandbox,
+        providerCheckoutUrl: checkoutUrl, providerQrPayload: intent.qrPayload, providerSandbox: intent.sandbox,
       }, obligation.entity);
     } finally {
       this.pendingIntents.delete(obligationId);
@@ -744,9 +753,10 @@ export class PaymentService {
    * si un trousseau subsiste) puis les autres clés actives du trousseau (rotation).
    */
   private providerKeys(provider: string): ProviderKey[] | undefined {
-    const current = this.providerSecrets[provider];
-    if (!current) return undefined;
-    const ring = this.providerKeyRings[provider] ?? [];
+    // Sécurité (12/2026) : propriétés PROPRES seulement (« constructor », « __proto__ »… ⇒ prestataire inconnu, jamais 500).
+    const current = Object.hasOwn(this.providerSecrets, provider) ? this.providerSecrets[provider] : undefined;
+    if (typeof current !== 'string' || !current) return undefined;
+    const ring = (Object.hasOwn(this.providerKeyRings, provider) ? this.providerKeyRings[provider] : undefined) ?? [];
     const head = ring.find((k) => k.secret === current) ?? { kid: DEFAULT_KEY_ID, secret: current };
     return [head, ...ring.filter((k) => k.secret !== current && k.kid !== head.kid)];
   }
@@ -1580,8 +1590,8 @@ export class PaymentService {
    * si le secret de l'opérateur n'est pas un secret de démonstration : avec une vraie clé, seul l'opérateur confirme.
    */
   demoOperatorCallback(provider: string, paymentReference: string): { raw: string; headers: { signature: string; nonce: string; timestamp: string } } {
-    const secret = this.providerSecrets[provider];
-    if (!secret || !/^demo-/i.test(secret)) throw conflict('SIMULATION_FORBIDDEN', 'Simulation réservée à un opérateur de démonstration (secret de démonstration).');
+    const secret = Object.hasOwn(this.providerSecrets, provider) ? this.providerSecrets[provider] : undefined;
+    if (typeof secret !== 'string' || !secret || !/^demo-/i.test(secret)) throw conflict('SIMULATION_FORBIDDEN', 'Simulation réservée à un opérateur de démonstration (secret de démonstration).');
     const order = this.orders.findOne((o) => o.paymentReference === paymentReference);
     if (!order) throw notFound('PAYMENT_REFERENCE_NOT_FOUND', `Référence inconnue : ${paymentReference}`);
     if (order.provider) throw conflict('PROVIDER_ORDER', 'Référence liée à une passerelle (BitriPay, KODA) : utilisez la simulation de la passerelle.');

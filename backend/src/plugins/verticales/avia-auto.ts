@@ -30,7 +30,7 @@ import { actorOf } from '../../core/audit.js';
 import type { User } from '../../core/auth.js';
 import { DAY_MS, kinshasaDate } from '../../core/clock.js';
 import { badRequest, conflict, forbidden, notFound, unprocessable } from '../../core/errors.js';
-import { authorize, evaluate } from '../../core/policy.js';
+import { assertDistinctPerson, authorize, definePolicy, evaluate, GRANTS } from '../../core/policy.js';
 import { IdGenerator, InMemoryRepository } from '../../core/repository.js';
 import { taxpayerRecipient } from '../../modules/identity/recipients.js';
 import type { RuleRecord } from '../../modules/rules/service.js';
@@ -38,6 +38,13 @@ import { AVIA_RULE_CODE, CONTRADICTORY_DAYS, type AviaService } from './avia.js'
 import type { AviaCadreService } from './avia-cadre.js';
 import { centsToUsd, signedCents, usdToCents, type AviaRrhService, type RrhAirlineLine } from './avia-rrh.js';
 import { P } from './policies.js';
+
+/**
+ * Sécurité (12/2026) : un trop-reversé ne repose que sur les montants déclarés par la banque collectrice (saisie R33) :
+ * il ne devient un crédit imputable qu'après VALIDATION du Trésor par une personne distincte de celles qui ont saisi les
+ * reversements. La facturation automatique des écarts positifs reste inchangée (décision du 27/09/2026).
+ */
+definePolicy('verticales:avia.compensation.validate', { R17: GRANTS.always });
 
 /** Règle du registre qui liquide l'écart de reversement (formule sur `ecart_reversement`) : aucune valeur par défaut. */
 export const AVIA_GAP_RULE_CODE = 'AVIA-ECART-REVERSEMENT';
@@ -71,7 +78,12 @@ export interface AviaAutoExecution {
   /** Crédits de compensation antérieurs imputés sur cet avis (USD). */
   creditsApplied: { executionId: string; amount: string }[];
   /** Trop-reversé constaté : crédit en faveur de la compagnie (USD), imputé sur un prochain avis. */
-  compensation: { amount: string; remaining: string; imputations: { executionId: string; amount: string; at: string }[] } | null;
+  compensation: {
+    amount: string; remaining: string; imputations: { executionId: string; amount: string; at: string }[];
+    /** PROPOSEE à la constatation ; imputable seulement une fois VALIDEE par le Trésor (personne distincte). */
+    status?: 'PROPOSEE' | 'VALIDEE' | 'REJETEE';
+    decidedBy?: string; decidedAt?: string; decisionMotif?: string;
+  } | null;
   /** Écarts sans montant exécutable (règle absente, fret hors règle…) : restent des propositions. */
   notExecuted: { label: string; reason: string }[];
   contradictory: { openedAt: string; deadline: string; observations: { at: string; by: string; text: string; documents: string[]; appealIds: string[] }[] };
@@ -143,7 +155,7 @@ export class AviaAutoService {
 
   /** Crédits de compensation disponibles d'une compagnie (trop-reversés constatés, non encore imputés). */
   creditsOf(airline: string) {
-    return this.executions.find((e) => e.airlineTaxpayerId === airline && !!e.compensation && usdToCents(e.compensation.remaining) > 0n)
+    return this.executions.find((e) => e.airlineTaxpayerId === airline && !!e.compensation && e.compensation.status === 'VALIDEE' && usdToCents(e.compensation.remaining) > 0n)
       .sort((a, b) => a.period.localeCompare(b.period));
   }
 
@@ -188,7 +200,8 @@ export class AviaAutoService {
         }
       }
     } else if (gap < 0n) {
-      compensation = { amount: centsToUsd(-gap), remaining: centsToUsd(-gap), imputations: [] };
+      // Proposition seulement : imputable après validation du Trésor par une personne distincte (validateCompensation).
+      compensation = { amount: centsToUsd(-gap), remaining: centsToUsd(-gap), imputations: [], status: 'PROPOSEE' };
     }
     if (line.boardedWithoutIfa > 0) {
       const rule = this.activeRule(AVIA_RULE_CODE);
@@ -217,14 +230,17 @@ export class AviaAutoService {
         if (billings.length) {
           this.avia.declarations.update({ ...d, status: 'FACTUREE', contradictory, billing: [...d.billing, ...billings.map((b) => ({ at: nowIso, by: this.system.id, outcome: 'EMISE' as const, reason: `Exécution automatique après arrêté ${act.reference} — règle ${b.ruleCode} v${b.ruleVersion}`, obligationId: b.obligationId }))] });
         } else if (compensation) {
-          this.avia.declarations.update({ ...d, status: 'COMPENSEE', contradictory, gapDecisions: [...(d.gapDecisions ?? []), { at: nowIso, by: this.system.id, outcome: 'COMPENSATION', reason: `Compensation automatique après arrêté ${act.reference} : trop-reversé de ${compensation.amount} USD imputé sur le prochain avis.`, proposalRef: recId }] });
+          this.avia.declarations.update({ ...d, status: 'COMPENSEE', contradictory, gapDecisions: [...(d.gapDecisions ?? []), { at: nowIso, by: this.system.id, outcome: 'COMPENSATION', reason: `Compensation proposée après arrêté ${act.reference} : trop-reversé de ${compensation.amount} USD, imputable sur le prochain avis après validation du Trésor (personne distincte).`, proposalRef: recId }] });
         }
       }
     }
     for (const b of billings) {
       this.ctx.audit.append({ actor: actorOf(this.system), action: 'avia.auto.billing.issued', resourceType: 'avia_auto_execution', resourceId: id, details: { obligationId: b.obligationId, ruleCode: b.ruleCode, ruleVersion: b.ruleVersion, amount: b.amount, base: b.base, act: act.reference, trigger } });
     }
-    if (compensation) this.ctx.audit.append({ actor: actorOf(this.system), action: 'avia.auto.compensation.recorded', resourceType: 'avia_auto_execution', resourceId: id, details: { amount: compensation.amount, act: act.reference, trigger } });
+    if (compensation) {
+      this.ctx.audit.append({ actor: actorOf(this.system), action: 'avia.auto.compensation.recorded', resourceType: 'avia_auto_execution', resourceId: id, details: { amount: compensation.amount, act: act.reference, trigger, status: 'PROPOSEE' } });
+      this.ctx.alerts.raise({ type: 'AVIA_COMPENSATION_A_VALIDER', severity: 'MEDIUM', source: 'avia', detail: `Trop-reversé de ${compensation.amount} USD (${line.airlineName}, ${period}) constaté sur relevé bancaire : compensation à valider par le Trésor avant toute imputation.`, context: { executionId: id }, notifyRoles: ['R17'] });
+    }
     for (const n of notExecuted) this.ctx.audit.append({ actor: actorOf(this.system), action: 'avia.auto.not_executed', resourceType: 'avia_auto_execution', resourceId: id, outcome: 'DENIED', details: n });
     const tp = this.ctx.taxpayers.taxpayers.get(line.airlineTaxpayerId);
     // L'avis émis est notifié par le moteur de liquidation ; la compensation et l'ouverture du contradictoire le sont ici.
@@ -334,6 +350,24 @@ export class AviaAutoService {
     return this.view(saved);
   }
 
+  /**
+   * Validation (ou rejet) par le Trésor d'une compensation PROPOSÉE : personne distincte de celles qui ont saisi les
+   * reversements de la compagnie pour le mois (banque collectrice, partenaire BSP). Seule une compensation VALIDÉE est
+   * imputée sur un prochain avis.
+   */
+  validateCompensation(user: User, id: string, input: { approve: boolean; motif: string }) {
+    authorize(user, 'verticales:avia.compensation.validate');
+    const e = this.exec(id);
+    if (!e.compensation) throw unprocessable('AUCUNE_COMPENSATION', `Aucune compensation sur l'exécution ${id}.`);
+    if ((e.compensation.status ?? 'PROPOSEE') !== 'PROPOSEE') throw conflict('COMPENSATION_DEJA_DECIDEE', `Compensation déjà ${e.compensation.status}.`);
+    const recorders = this.rrh.remittances.find((r) => r.airlineTaxpayerId === e.airlineTaxpayerId && r.period === e.period).map((r) => r.by);
+    assertDistinctPerson(user.id, recorders, 'Deux personnes : la compensation est validée par une autre personne que celles qui ont saisi les reversements.');
+    const at = this.now().toISOString();
+    const saved = this.executions.update({ ...e, compensation: { ...e.compensation, status: input.approve ? 'VALIDEE' : 'REJETEE', ...(input.approve ? {} : { remaining: '0.00' }), decidedBy: user.id, decidedAt: at, decisionMotif: input.motif } });
+    this.ctx.audit.append({ actor: actorOf(user), action: input.approve ? 'avia.auto.compensation.validated' : 'avia.auto.compensation.rejected', resourceType: 'avia_auto_execution', resourceId: id, details: { amount: e.compensation.amount, motif: input.motif, recorders } });
+    return this.view(saved);
+  }
+
   view(e: AviaAutoExecution) {
     const obligations = e.billings.map((b) => {
       const ob = this.ctx.assessment.obligations.get(b.obligationId);
@@ -368,7 +402,7 @@ export class AviaAutoService {
     const paxRule = this.activeRule(AVIA_RULE_CODE);
     const billed = this.executions.all().flatMap((e) => e.billings.map((b) => b.amount));
     const credits = this.executions.all().filter((e) => e.compensation).reduce((s, e) => s + usdToCents(e.compensation!.amount), 0n);
-    const remaining = this.executions.all().filter((e) => e.compensation).reduce((s, e) => s + usdToCents(e.compensation!.remaining), 0n);
+    const remaining = this.executions.all().filter((e) => e.compensation?.status === 'VALIDEE').reduce((s, e) => s + usdToCents(e.compensation!.remaining), 0n);
     return {
       currentMode: { period, ...m },
       scheduler: { active: this.schedulerActive, frequency: 'Mensuelle (mois échu), vérifiée chaque heure', lastRun: this.runs.all().sort((a, b) => b.at.localeCompare(a.at))[0] ?? null },

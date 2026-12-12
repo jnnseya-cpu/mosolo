@@ -151,6 +151,9 @@ describe('Crédit groupé d’un prestataire découpé par le fichier de détail
     expect(wrong.json().code).toBe('GROUPED_CREDIT_MISMATCH');
     const ok = await env.req('POST', `/v1/tresor/exceptions/${exId}/detail-prestataire`, 'u-analyste-rappro', { details: [{ paymentReference: a.order.paymentReference, amount: a.order.amount }], detailFileSha256: sha256Hex('d1') });
     expect(ok.statusCode).toBe(200);
+    // Sécurité (12/2026) : le fichier saisi devient une proposition, appliquée sur décision d'une autre personne.
+    const dec = await env.req('POST', `/v1/tresor/appariements/propositions/${ok.json().id}/decision`, 'u-tresor', { approve: true, motif: 'Fichier de détail conforme au relevé (test).' });
+    expect(dec.json().status).toBe('CONFIRMEE');
     expect(env.app.ctx.treasury.exceptions.get(exId)!.status).toBe('RESOLUE');
     expect(env.app.ctx.payments.byReference(a.order.paymentReference)!.status).toBe('RAPPROCHE');
   });

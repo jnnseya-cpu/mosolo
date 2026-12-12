@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { ManualClock } from '../src/core/clock.js';
-import { signedCallbackHeaders } from '../src/modules/payments/callback-signing.js';
+import { PARKING_GATEWAY_DOMAIN, signedCallbackHeaders } from '../src/modules/payments/callback-signing.js';
 import { parkingPlugin } from '../src/plugins/parking/plugin.js';
 import { PARKING_DEMO } from '../src/plugins/parking/seed.js';
 import type { ParkingService } from '../src/plugins/parking/service.js';
@@ -41,7 +41,8 @@ function confirm(env: TestEnv, paymentReference: string) {
 /** Message de la passerelle de l'opérateur, signé (schéma v2 des rappels). */
 function gateway(env: TestEnv, body: Record<string, unknown>, opts: { secret?: string; nonce?: string } = {}) {
   const raw = JSON.stringify(body);
-  const h = signedCallbackHeaders(opts.secret ?? PROVIDER_SECRET, raw, env.clock.now(), opts.nonce ? { nonce: opts.nonce } : {});
+  // Sécurité (12/2026) : domaine de signature propre à la passerelle du stationnement.
+  const h = signedCallbackHeaders(opts.secret ?? PROVIDER_SECRET, raw, env.clock.now(), { domain: PARKING_GATEWAY_DOMAIN, ...(opts.nonce ? { nonce: opts.nonce } : {}) });
   return env.app.inject({ method: 'POST', url: '/v1/parking/canal-texte/passerelle/mm-operator-a', headers: { 'content-type': 'application/json', 'x-signature': h.signature, 'x-nonce': h.nonce, 'x-timestamp': h.timestamp }, payload: raw });
 }
 

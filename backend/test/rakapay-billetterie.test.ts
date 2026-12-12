@@ -48,7 +48,8 @@ describe('RakaPay — limites approuvées, commission instantanée, analyse quot
     expect((await env.req('POST', `/v1/rakapay/operateurs/${opId}/grille-commissions`, 'op-admin', { rates: [{ offerId: '*', pct: '12' }] })).json().code).toBe('OUTSIDE_APPROVED_LIMITS');
     expect((await env.req('POST', `/v1/rakapay/operateurs/${opId}/grille-commissions`, 'op-admin', { rates: [{ offerId: '*', pct: '8' }] })).statusCode).toBe(200);
     // Vente : commission instantanée (8 % de 1 800).
-    const sale = (await env.req('POST', '/v1/rakapay/ventes-privees', 'op-agent-a', { offerId, channel: 'MOBILE_MONEY' })).json();
+    // Sécurité (12/2026) : commission créditée seulement avec la référence de transaction du prestataire.
+    const sale = (await env.req('POST', '/v1/rakapay/ventes-privees', 'op-agent-a', { offerId, channel: 'MOBILE_MONEY', providerTxnRef: 'MM-TXN-000001' })).json();
     expect(sale.commission).toMatchObject({ pct: '8' });
     expect(Number(sale.commission.amount.amount)).toBe(144);
     expect((await env.req('GET', '/v1/rakapay/commissions/mes-commissions', 'op-agent-a')).json().items).toHaveLength(1);

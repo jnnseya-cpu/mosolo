@@ -32,6 +32,24 @@ export interface IntentRequest {
   operator?: string;
 }
 
+/**
+ * Sécurité (12/2026) : adresse de la page de paiement renvoyée par un prestataire, avant tout stockage. Seule une
+ * adresse absolue HTTPS (sans identifiants) est retenue ; en bac à sable, aussi la page SIMULÉE relative de MOSOLO
+ * (`/demo/passerelle/…`). Sinon : null (l'appelant journalise le refus).
+ */
+export function safeCheckoutUrl(url: string | null | undefined, opts: { sandbox: boolean }): string | null {
+  if (!url) return null;
+  const u = url.trim();
+  if (opts.sandbox && /^\/demo\/passerelle\/[A-Za-z0-9_-]+(\?[^\s<>"'\\]*)?$/.test(u)) return u;
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 export interface CreatedIntent {
   providerIntentId: string;
   checkoutUrl: string | null;

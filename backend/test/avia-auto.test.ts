@@ -95,6 +95,9 @@ describe('AVIA — exécution automatique des écarts mensuels après arrêté (
     expect(sept).toMatchObject({ kind: 'COMPENSATION', trigger: 'PLANIFIEE', compensation: { amount: '30.00', remaining: '30.00' } });
     expect(svc.avia.declarations.findOne((d) => d.taxpayerId === B && d.period === '2026-09')!.status).toBe('COMPENSEE');
     expect(svc.aviaAuto!.scheduledTick()).toEqual({ ran: false });
+    // Sécurité (12/2026) : le trop-reversé (relevé de la seule banque) est validé par le Trésor avant toute imputation.
+    expect(svc.aviaAuto!.creditsOf(B)).toHaveLength(0);
+    expect((await env.req('POST', `/v1/verticales/avia/auto/executions/${sept.id}/compensation/decision`, 'u-tresor', { approve: true, motif: 'Relevé bancaire contrôlé (test).' })).statusCode).toBe(200);
 
     // Octobre : 12 billets à 5 USD embarqués, rien crédité → écart 60 USD ; sans règle ACTIVE : rien n'est émis.
     const tickets = Array.from({ length: 12 }, (_, i) => ({ ticketNumber: `99900000${String(i).padStart(4, '0')}`, flightNumber: 'XB201', flightDate: '2026-10-02', destination: 'FBM', passengerRef: `PNR-OCT-${i}`, urbanTax: { amount: '5.00', currency: 'USD' } }));

@@ -52,32 +52,40 @@ export function parseProviderKeyRing(raw: string | undefined): ProviderKey[] {
   return [{ kid: DEFAULT_KEY_ID, secret: value }];
 }
 
-export function canonicalCallbackString(timestamp: string, nonce: string, rawBody: string): string {
-  return `mosolo-callback-${CALLBACK_SIGNATURE_VERSION}\n${timestamp}\n${nonce}\n${rawBody}`;
+/** Domaine de signature des rappels de paiement (préfixe de la chaîne canonique). */
+export const CALLBACK_DOMAIN = `mosolo-callback-${CALLBACK_SIGNATURE_VERSION}`;
+/**
+ * Sécurité (12/2026) : domaine DISTINCT pour la passerelle texte du stationnement (USSD/SMS), signée avec les mêmes
+ * clés d'opérateur — un message de la passerelle ne peut jamais être rejoué comme rappel de paiement, ni l'inverse.
+ */
+export const PARKING_GATEWAY_DOMAIN = 'mosolo-parking-v1';
+
+export function canonicalCallbackString(timestamp: string, nonce: string, rawBody: string, domain: string = CALLBACK_DOMAIN): string {
+  return `${domain}\n${timestamp}\n${nonce}\n${rawBody}`;
 }
 
 /** Signature hexadécimale v2 (sans préfixe). */
-export function signCallback(secret: string, timestamp: string, nonce: string, rawBody: string): string {
-  return hmacSha256Hex(secret, canonicalCallbackString(timestamp, nonce, rawBody));
+export function signCallback(secret: string, timestamp: string, nonce: string, rawBody: string, domain: string = CALLBACK_DOMAIN): string {
+  return hmacSha256Hex(secret, canonicalCallbackString(timestamp, nonce, rawBody, domain));
 }
 
 /**
  * En-têtes complets d'un rappel signé (simulateurs de démonstration, points agréés, tests) : horodatage `at`, nonce
  * aléatoire, signature v2 et kid éventuel.
  */
-export function signedCallbackHeaders(secret: string, rawBody: string, at: Date, opts: { nonce?: string; kid?: string } = {}): { signature: string; nonce: string; timestamp: string; keyId?: string } {
+export function signedCallbackHeaders(secret: string, rawBody: string, at: Date, opts: { nonce?: string; kid?: string; domain?: string } = {}): { signature: string; nonce: string; timestamp: string; keyId?: string } {
   const timestamp = at.toISOString();
   const nonce = opts.nonce ?? randomUUID();
-  return { signature: `${CALLBACK_SIGNATURE_VERSION}=${signCallback(secret, timestamp, nonce, rawBody)}`, nonce, timestamp, ...(opts.kid ? { keyId: opts.kid } : {}) };
+  return { signature: `${CALLBACK_SIGNATURE_VERSION}=${signCallback(secret, timestamp, nonce, rawBody, opts.domain)}`, nonce, timestamp, ...(opts.kid ? { keyId: opts.kid } : {}) };
 }
 
 /**
  * Vérification à temps constant contre les clés candidates (toutes comparées, sans sortie anticipée) ; renvoie le kid
  * de la clé qui a signé, ou undefined.
  */
-export function verifyCallbackSignature(keys: ProviderKey[], signature: string, timestamp: string, nonce: string, rawBody: string): string | undefined {
+export function verifyCallbackSignature(keys: ProviderKey[], signature: string, timestamp: string, nonce: string, rawBody: string, domain: string = CALLBACK_DOMAIN): string | undefined {
   const provided = signature.trim().replace(/^(v2|sha256)=/i, '').toLowerCase();
-  const canonical = canonicalCallbackString(timestamp, nonce, rawBody);
+  const canonical = canonicalCallbackString(timestamp, nonce, rawBody, domain);
   let matched: string | undefined;
   for (const k of keys) {
     if (safeEqualHex(hmacSha256Hex(k.secret, canonical), provided) && matched === undefined) matched = k.kid;

@@ -566,7 +566,7 @@ export class PostesService {
       this.audit(u, 'postes.fiche.action_refusee', 'fiche', ficheId, { action: input.action, raison: possible.raison }, 'DENIED');
       throw forbidden('ACTION_INDISPONIBLE', possible.raison ?? 'Action indisponible depuis le poste.');
     }
-    if (it.demandeurId === u.id) throw forbidden('SEPARATION_OF_DUTIES', 'Une personne ne décide jamais un élément qu’elle a demandé (y compris par délégation).');
+    if (it.demandeurId) assertDistinctPerson(u.id, [it.demandeurId], 'Une personne ne décide jamais un élément qu’elle a demandé (y compris par délégation).');
     this.garderDecision(u, device);
     if (it.dossier) {
       const d = this.dossiers.get(it.dossier.id)!;

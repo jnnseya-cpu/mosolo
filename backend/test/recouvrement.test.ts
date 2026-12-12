@@ -72,7 +72,9 @@ describe('Registre juridique — suspension, abrogation, versions', () => {
     const { id } = await publishCertifiedRule(env, { code: 'TEST-ABRO' });
     const bad = await env.req('POST', `/v1/legal-rules/${id}/abrogate`, 'u-autorite-publication', { date: '2026-10-15', instrumentId: 'ol-69-006', reason: 'Abrogation par un texte non certifié' });
     expect(bad.json().code).toBe('INSTRUMENT_NOT_IN_FORCE');
-    const ok = await env.req('POST', `/v1/legal-rules/${id}/abrogate`, 'u-autorite-publication', { date: '2026-10-15', instrumentId: 'demo-instrument-001', reason: 'Abrogation fictive de démonstration' });
+    expect((await env.req('POST', `/v1/legal-rules/${id}/abrogate`, 'u-autorite-publication', { date: '2026-10-15', instrumentId: 'demo-instrument-001', reason: 'Abrogation fictive de démonstration' })).statusCode).toBe(202);
+    // Sécurité (12/2026) : abrogation proposée puis approuvée par une seconde personne.
+    const ok = await env.req('POST', `/v1/legal-rules/${id}/abrogation/decide`, 'u-validateur-financier', { approve: true, reason: 'Abrogation approuvée (test)' });
     expect(ok.statusCode).toBe(200);
     expect(ok.json().rule).toMatchObject({ status: 'ACTIVE', abrogation: { date: '2026-10-15', instrumentId: 'demo-instrument-001' } });
     expect((await liquidate(env, id)).statusCode).toBe(201);
@@ -86,7 +88,9 @@ describe('Registre juridique — suspension, abrogation, versions', () => {
 
   it('abrogation d’un instrument : liste noire + règles à examiner, sans abrogation automatique', async () => {
     const env = await setupRecovery();
-    const r = await env.req('POST', '/v1/legal-instruments/demo-instrument-001/abrogate', 'u-autorite-publication', { date: '2026-12-31', abrogatedBy: 'ol-18-004', reason: 'Abrogation fictive pour le test' });
+    expect((await env.req('POST', '/v1/legal-instruments/demo-instrument-001/abrogate', 'u-autorite-publication', { date: '2026-12-31', abrogatedBy: 'ol-18-004', reason: 'Abrogation fictive pour le test' })).statusCode).toBe(202);
+    // Sécurité (12/2026) : abrogation proposée puis approuvée par une seconde personne.
+    const r = await env.req('POST', '/v1/legal-instruments/demo-instrument-001/abrogation/decide', 'u-validateur-financier', { approve: true, reason: 'Abrogation approuvée (test)' });
     expect(r.statusCode).toBe(200);
     expect(r.json().instrument.status).toBe('ABROGE');
     expect(r.json().rulesToReview.map((x: { code: string }) => x.code)).toContain('DEMO-IF-BATI');

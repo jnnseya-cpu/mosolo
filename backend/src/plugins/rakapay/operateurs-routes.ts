@@ -50,7 +50,10 @@ export function registerOperateursRoutes(app: FastifyInstance, svc: RakaPayServi
 
   // Circuit privé séparé (AC-TKT-01).
   app.post('/v1/rakapay/ventes-privees', async (req, reply) =>
-    reply.code(201).send(o.recordPrivateSale(requireUser(req), parse(z.object({ offerId: z.string().min(1).max(64), channel: z.string().min(2).max(20) }).strict(), req.body))));
+    reply.code(201).send(o.recordPrivateSale(requireUser(req), parse(z.object({ offerId: z.string().min(1).max(64), channel: z.string().min(2).max(20), providerTxnRef: z.string().max(64).optional() }).strict(), req.body))));
+  // Sécurité (12/2026) : confirmation d'une vente en attente par la référence de transaction du prestataire.
+  app.post<{ Params: { id: string } }>('/v1/rakapay/ventes-privees/:id/confirmation', async (req) =>
+    o.confirmPrivateSale(requireUser(req), req.params.id, parse(z.object({ providerTxnRef: z.string().min(1).max(64) }).strict(), req.body)));
   app.post<{ Params: { id: string } }>('/v1/rakapay/ventes-privees/:id/annulation', async (req, reply) =>
     reply.code(201).send(o.cancelPrivateSale(requireUser(req), req.params.id, parse(z.object({ motif }).strict(), req.body).motif)));
 
