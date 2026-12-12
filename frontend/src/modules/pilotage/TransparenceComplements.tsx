@@ -9,7 +9,7 @@ import { useApi } from '../../hooks/useApi';
 import { api } from '../../lib/api';
 import { DataTable } from '../../components/DataTable';
 import { StatusBadge } from '../../components/StatusBadge';
-import { currentQuarter, Section } from './shared';
+import { lastClosedQuarter, Section } from './shared';
 import { hasRole } from './planif';
 import { Indicateurs, montants, type Indicator } from '../decision/commun';
 import { DonutViz, fmtCompact, fmtNombre, LineAreaViz, StatusDistribution } from '../../components/viz';
@@ -19,7 +19,7 @@ interface Shares { period: string; mode: string; notice: string; suppressed: boo
 interface Suivi { indicators: Indicator[]; quarters: { period: string; due: string; publishedAt: string | null; onTime: boolean | null }[]; params: { publicationDelayDays: number; status: string }; consultationsByDay?: { day: string; count: number }[] }
 
 export function PartsRepartition() {
-  const [period, setPeriod] = useState(currentQuarter());
+  const [period, setPeriod] = useState(lastClosedQuarter());
   const q = useApi(() => api<Shares>(`/v1/public/transparence/repartition/${period}`), [period]);
   return (
     <Section title="Parts de répartition par catégorie de bénéficiaire (§ 37A.6)" sub={q.data ? `${q.data.notice} ${q.data.method}` : 'Recettes rapprochées du trimestre, agrégées.'} tools={<input aria-label="Trimestre" value={period} onChange={(e) => setPeriod(e.target.value)} size={9} />}>

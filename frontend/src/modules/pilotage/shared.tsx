@@ -82,6 +82,12 @@ export function currentQuarter(d = new Date()): string {
   return `${d.getUTCFullYear()}-T${Math.floor(d.getUTCMonth() / 3) + 1}`;
 }
 
+/** Dernier trimestre clos : la répartition publique n'est servie que pour un trimestre achevé (audit du 12/12/2026). */
+export function lastClosedQuarter(d = new Date()): string {
+  const q = Math.floor(d.getUTCMonth() / 3) + 1;
+  return q === 1 ? `${d.getUTCFullYear() - 1}-T4` : `${d.getUTCFullYear()}-T${q - 1}`;
+}
+
 // ————————————————————————— formats —————————————————————————
 
 export function useFmt() {

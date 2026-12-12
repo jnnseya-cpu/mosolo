@@ -61,7 +61,7 @@ export function registerCitoyenRoutes(app: FastifyInstance, ctx: AppContext, svc
 
   // ───────── Module 3 : attestation de situation (le quitus garde son propre circuit) ─────────
   app.post('/v1/citoyen/situation/attestations', async (req, reply) => reply.code(201).send(svc.situation.emettre(requireUser(req), parse(z.object({ taxpayerId: z.string().max(60).optional() }).strict(), req.body ?? {}).taxpayerId)));
-  app.get('/v1/public/attestations-situation/:id', async (req) => svc.situation.verifier((req.params as { id: string }).id, (req.query as { sig?: string }).sig));
+  app.get('/v1/public/attestations-situation/:id', async (req) => svc.situation.verifier((req.params as { id: string }).id, (req.query as { sig?: string }).sig, `ip:${req.ip}`));
 
   // ───────── Module 4 : application Android et iOS ─────────
   app.post('/v1/public/application/installations', async (req, reply) => {
@@ -86,7 +86,8 @@ export function registerCitoyenRoutes(app: FastifyInstance, ctx: AppContext, svc
   app.get('/v1/public/transport/cartes/:id', async (req) => {
     const { id } = req.params as { id: string };
     const { sig } = req.query as { sig?: string };
-    return svc.transport.verifierCarte(id, sig);
+    // Garde anti-énumération des vérifications publiques (audit du 12/12/2026).
+    return svc.transport.verifierCarte(id, sig, `ip:${req.ip}`);
   });
 
   // ───────── Module 7 : relations (revue des obligations à la date d'effet) ─────────
