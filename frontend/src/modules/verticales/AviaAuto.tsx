@@ -24,7 +24,7 @@ export interface AviaAutoExecution {
   remittanceGap: string; boardedWithoutIfa: number; gapLabels: string[];
   billings: { ruleCode: string; ruleVersion: number; obligationId: string; amount: Money; label: string; status: string | null; dueDate: string | null; appeal: { id: string; status: string } | null }[];
   creditsApplied: { executionId: string; amount: string }[];
-  compensation: { amount: string; remaining: string } | null;
+  compensation: { amount: string; remaining: string; status?: 'PROPOSEE' | 'VALIDEE' | 'REFUSEE' } | null;
   notExecuted: { label: string; reason: string }[];
   contradictory: { deadline: string; observations: { at: string; text: string; appealIds: string[] }[] };
   contradictoryOpen: boolean; total: Money; notice: string; at: string;
@@ -54,8 +54,11 @@ function useAction() {
 }
 
 function ExecutionCard({ e, airline, onChange }: { e: AviaAutoExecution; airline?: boolean; onChange: () => void }) {
-  const { fmtDate } = useApp();
+  const { fmtDate, user } = useApp();
   const a = useAction();
+  // Validation d'une compensation : Trésor (R17), personne distincte de la saisie des reversements (contrôle serveur).
+  const tresor = !!user?.roles.includes('R17');
+  const [motifCompensation, setMotifCompensation] = useState('');
   const [text, setText] = useState('');
   return (
     <article className="panel" aria-label={`Exécution ${e.id}`}>
@@ -75,7 +78,21 @@ function ExecutionCard({ e, airline, onChange }: { e: AviaAutoExecution; airline
         </ul>
       )}
       {e.creditsApplied.length > 0 && <p className="small">Crédits de compensation imputés : {e.creditsApplied.map((c) => `${c.amount} USD (${c.executionId})`).join(', ')}</p>}
-      {e.compensation && <p className="small"><Icon name="check" size={13} /> Trop-reversé de {e.compensation.amount} USD porté au crédit de la compagnie — reste à imputer : {e.compensation.remaining} USD.</p>}
+      {e.compensation && (e.compensation.status ?? 'PROPOSEE') === 'VALIDEE' && <p className="small"><Icon name="check" size={13} /> Trop-reversé de {e.compensation.amount} USD porté au crédit de la compagnie — reste à imputer : {e.compensation.remaining} USD.</p>}
+      {e.compensation && e.compensation.status === 'REFUSEE' && <p className="small muted">Compensation de {e.compensation.amount} USD refusée par le Trésor.</p>}
+      {e.compensation && (e.compensation.status ?? 'PROPOSEE') === 'PROPOSEE' && (
+        <div className="callout callout-warn"><div className="stack-sm">
+          <p className="small">Trop-reversé de {e.compensation.amount} USD <strong>proposé</strong> en compensation : rien n’est imputé avant la validation du Trésor par une autre personne que celle qui a saisi les reversements (audit du 12/12/2026).</p>
+          {tresor && (
+            <div className="stack-sm">
+              <label className="field"><span>Motif de la décision</span><input value={motifCompensation} onChange={(ev) => setMotifCompensation(ev.target.value)} /></label>
+              <div className="btn-row">
+                {[true, false].map((approve) => <button key={String(approve)} type="button" className={`btn btn-sm ${approve ? 'btn-primary' : 'btn-ghost'}`} disabled={a.busy || motifCompensation.trim().length < 10} onClick={() => void a.run(async () => { await api(`/v1/verticales/avia/auto/executions/${e.id}/compensation/decision`, { method: 'POST', body: { approve, motif: motifCompensation } }); setMotifCompensation(''); onChange(); }, approve ? 'Compensation validée : imputable sur les écarts suivants.' : 'Compensation refusée.')}>{approve ? 'Valider la compensation' : 'Refuser'}</button>)}
+              </div>
+            </div>
+          )}
+        </div></div>
+      )}
       {e.notExecuted.map((n) => <p key={n.label} className="small muted">{n.label} — {n.reason}</p>)}
       <p className="small">
         Procédure contradictoire {e.contradictoryOpen ? `ouverte jusqu’au ${fmtDate(e.contradictory.deadline)}` : `close depuis le ${fmtDate(e.contradictory.deadline)} (recours de droit commun ouvert)`} — {e.contradictory.observations.length} observation(s).

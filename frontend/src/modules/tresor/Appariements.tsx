@@ -33,7 +33,7 @@ export function AppariementsView({ board, canPropose, canDecide, onChanged }: { 
     const text = (detail[exceptionId] ?? '').trim();
     const details = text.split('\n').map((l) => l.split(/[;,\t]/).map((s) => s.trim())).filter((p) => p.length >= 3 && p[0])
       .map(([paymentReference, amount, currency]) => ({ paymentReference: paymentReference!, amount: { amount: amount!, currency: currency! } }));
-    await run(`/v1/tresor/exceptions/${exceptionId}/detail-prestataire`, { details, detailFileSha256: await sha256Hex(text) }, 'Crédit groupé apparié : exception résolue.', onChanged);
+    await run(`/v1/tresor/exceptions/${exceptionId}/detail-prestataire`, { details, detailFileSha256: await sha256Hex(text) }, 'Appariement proposé : il ne prend effet qu’après la décision d’une autre personne du Trésor.', onChanged);
   }
   return (
     <>

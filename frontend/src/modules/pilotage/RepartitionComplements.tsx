@@ -24,6 +24,8 @@ export interface ConventionView {
 export interface AutomationView {
   mode: 'SIMULATION_QUOTIDIENNE' | 'PROPOSITION_QUATRE_YEUX' | 'EXECUTION_AUTOMATIQUE';
   periodicite: string | null; convention: ConventionView | null; missing: string[]; rule: string;
+  /** Remplacement de convention sur une clé ACTIVE, en attente de la décision d'une autre personne (audit du 12/12/2026). */
+  pendingConvention?: ConventionView | null;
   lastRun: { id: string; at: string; trigger: string; mode: string; created: string[]; skipped: { currency?: string; reason: string }[] } | null;
   simulations?: { id: string; period: string; currency: string; base: MoneyJSON; grossBase: MoneyJSON; payments: number; ledgerEntryIds: string[]; regularisation?: { amount: MoneyJSON; fromDistributions: string[] } }[];
 }
@@ -105,6 +107,30 @@ export function ActForm({ keyId, conditions, onDone }: { keyId: string; conditio
   );
 }
 
+/**
+ * Remplacement de convention en attente (audit du 12/12/2026) : l'exécution automatique de la clé est suspendue tant
+ * qu'une personne distincte de l'auteur et du décideur de l'activation n'a pas tranché.
+ */
+export function ConventionDecision({ keyId, pending, onDone }: { keyId: string; pending: ConventionView; onDone: () => void }) {
+  const { run, busy, notice } = useRun(onDone);
+  const [motif, setMotif] = useState('');
+  const decide = (approve: boolean) => void run(`/v1/pilotage/repartition/cles/${encodeURIComponent(keyId)}/convention/decision`, { approve, motif }, approve ? 'Nouvelle convention approuvée : l’exécution automatique reprend avec ces comptes.' : 'Remplacement refusé : l’ancienne convention reste en vigueur.');
+  return (
+    <div className="callout callout-warn" role="group" aria-label="Remplacement de convention en attente">
+      <div className="stack-sm">
+        <p className="row-title">Remplacement de la convention proposé : {pending.reference} — {pending.bank} (par {pending.recordedBy})</p>
+        <p className="small">Comptes proposés : {pending.beneficiaries.map((b) => `${b.flow} ${b.currency} → ${b.alias}`).join(' · ')}. Exécution automatique suspendue jusqu’à la décision.</p>
+        <label className="field"><span className="label">Motif de la décision</span><input value={motif} onChange={(e) => setMotif(e.target.value)} /></label>
+        <div className="btn-row">
+          <button type="button" className="btn btn-primary btn-sm" disabled={busy || motif.trim().length < 10} onClick={() => decide(true)}>Approuver le remplacement</button>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={busy || motif.trim().length < 10} onClick={() => decide(false)}>Refuser</button>
+        </div>
+        {notice}
+      </div>
+    </div>
+  );
+}
+
 /** Enregistrement de la convention tripartite de règlement : périodicité et comptes verrouillés du coffre. */
 export function ConventionForm({ keyId, current, onDone }: { keyId: string; current: ConventionView | null; onDone: () => void }) {
   const { run, busy, notice } = useRun(onDone);
@@ -114,7 +140,7 @@ export function ConventionForm({ keyId, current, onDone }: { keyId: string; curr
   const slots = ['FLUX_1|USD', 'FLUX_2|USD', 'FLUX_1|CDF', 'FLUX_2|CDF'];
   const beneficiaries = slots.filter((s) => acc[s]?.trim()).map((s) => { const [flow, currency] = s.split('|') as [string, string]; return { flow, currency, alias: acc[s]!.trim() }; });
   return (
-    <form className="form" aria-label="Convention tripartite de règlement" onSubmit={(e) => { e.preventDefault(); void run(`/v1/pilotage/repartition/cles/${encodeURIComponent(keyId)}/convention`, { ...f, beneficiaries }, 'Convention enregistrée : exécution automatique dès que la clé est active.'); }}>
+    <form className="form" aria-label="Convention tripartite de règlement" onSubmit={(e) => { e.preventDefault(); void run(`/v1/pilotage/repartition/cles/${encodeURIComponent(keyId)}/convention`, { ...f, beneficiaries }, 'Convention enregistrée (sur une clé déjà active, un remplacement attend la décision d’une autre personne).'); }}>
       <h3 className="h-sub">Convention tripartite de règlement (Province – banque – Groupe Nseya)</h3>
       <div className="field-row">
         <div className="field"><label className="label" htmlFor="cv-ref">Référence</label><input id="cv-ref" required value={f.reference} onChange={set('reference')} /></div>

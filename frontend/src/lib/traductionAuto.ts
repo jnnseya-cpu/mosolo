@@ -2,7 +2,8 @@
  * Traduction automatique de l'écran (30/09/2026) : les textes affichés (et les attributs placeholder, title, aria-label)
  * sont envoyés par lots au serveur (POST /v1/traduction → Google Cloud Translation), puis remplacés à l'écran ; les
  * nouveaux textes sont suivis (MutationObserver). Le français d'origine est conservé et remis dès le retour au français.
- * Jamais traduits : champs de saisie, codes (classe « mono »), éléments marqués translate="no" ou data-no-translate.
+ * Jamais traduits : champs de saisie, codes (classe « mono »), éléments marqués translate="no" ou data-no-translate,
+ * cellules de données (TD), titres d'enregistrements (« row-title ») et textes porteurs de données personnelles (D-15).
  */
 import { api } from './api';
 
@@ -48,13 +49,21 @@ export function purgerDonneesEcran(): void {
   }
 }
 
+/**
+ * Sécurité / vie privée (D-15, audit du 12/12/2026) : un texte qui porte vraisemblablement une donnée personnelle ou
+ * financière n'est jamais envoyé au service de traduction — adresse électronique, numéro de téléphone, NIF, plaque,
+ * référence ou montant (suite de 4 chiffres ou plus, groupes de chiffres séparés). Il reste affiché en français.
+ */
+const DONNEE_SENSIBLE = /@|\d{4,}|\d[\d\s.,]{5,}\d|\b[A-Z]{1,4}[-/]?\d{2,}|\+\s?\d/;
 /** Texte à traduire : au moins deux lettres minuscules (pas un code, un nombre, une plaque, un montant seul). */
-const traduisible = (t: string) => /[a-zà-ÿ]{2}/.test(t) && t.trim().length > 1;
+export const traduisible = (t: string) => /[a-zà-ÿ]{2}/.test(t) && t.trim().length > 1 && !DONNEE_SENSIBLE.test(t);
 
 function exclu(el: Element | null): boolean {
   for (let e = el; e; e = e.parentElement) {
     if (EXCLUS.has(e.tagName.toUpperCase())) return true;
     if (e.getAttribute('translate') === 'no' || e.hasAttribute('data-no-translate') || e.classList.contains('mono')) return true;
+    // Vie privée (D-15) : cellules de données et titres d'enregistrements (noms, dossiers, doléances) jamais envoyés.
+    if (e.tagName.toUpperCase() === 'TD' || e.classList.contains('row-title')) return true;
   }
   return false;
 }

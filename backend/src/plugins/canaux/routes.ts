@@ -54,21 +54,27 @@ export function registerCanauxRoutes(app: FastifyInstance, ctx: AppContext, svc:
   // Ouverture de session : le numéro appelant n'est cru que s'il est attesté par la passerelle de l'opérateur
   // (HMAC-SHA256 du corps brut, en-tête x-mosolo-signature, secret USSD_GATEWAY_SECRET / SVI_GATEWAY_SECRET).
   // Hors démonstration, sans secret configuré : refus 503. En démonstration sans secret : simulateur (numéro non attesté).
-  for (const [channel, base, secretName] of [['USSD', '/v1/ussd/sessions', 'USSD_GATEWAY_SECRET'], ['SVI', '/v1/ivr/sessions', 'SVI_GATEWAY_SECRET']] as const) {
-    app.post(base, async (req, reply) => {
-      const secret = ctx.integrations.value(secretName);
-      if (!secret && !isDemoMode()) {
-        throw new ApiError(503, 'GATEWAY_NOT_CONFIGURED', `Passerelle ${channel} non configurée : secret de signature absent (${secretName}).`);
-      }
-      const g = gatewayGuard(req, secret, 'x-mosolo-signature');
-      const body = parse(startSchema, req.body);
-      return reply.code(201).send({ ...svc.engine.start(channel, body.msisdn, body.lang, !g.simulated), simulated: g.simulated });
-    });
-    app.post<{ Params: { id: string } }>(`${base}/:id/input`, async (req) => {
-      const body = parse(inputSchema, req.body);
-      return svc.engine.input(channel, req.params.id, body.input);
-    });
-  }
+  // Routes écrites une à une (catalogue des routes et verrou de non-régression) ; chaque saisie de session passe aussi par
+  // la passerelle signée hors démonstration (audit du 12/12/2026).
+  const garde = (req: Parameters<typeof gatewayGuard>[0], channel: 'USSD' | 'SVI', secretName: 'USSD_GATEWAY_SECRET' | 'SVI_GATEWAY_SECRET') => {
+    const secret = ctx.integrations.value(secretName);
+    if (!secret && !isDemoMode()) throw new ApiError(503, 'GATEWAY_NOT_CONFIGURED', `Passerelle ${channel} non configurée : secret de signature absent (${secretName}).`);
+    return gatewayGuard(req, secret, 'x-mosolo-signature');
+  };
+  const ouvrir = (channel: 'USSD' | 'SVI', secretName: 'USSD_GATEWAY_SECRET' | 'SVI_GATEWAY_SECRET') => async (req: Parameters<typeof gatewayGuard>[0] & { body: unknown }, reply: { code(n: number): { send(b: unknown): unknown } }) => {
+    const g = garde(req, channel, secretName);
+    const body = parse(startSchema, req.body);
+    return reply.code(201).send({ ...svc.engine.start(channel, body.msisdn, body.lang, !g.simulated), simulated: g.simulated });
+  };
+  const saisir = (channel: 'USSD' | 'SVI', secretName: 'USSD_GATEWAY_SECRET' | 'SVI_GATEWAY_SECRET') => async (req: Parameters<typeof gatewayGuard>[0] & { body: unknown; params: { id: string } }) => {
+    garde(req, channel, secretName);
+    const body = parse(inputSchema, req.body);
+    return svc.engine.input(channel, req.params.id, body.input);
+  };
+  app.post('/v1/ussd/sessions', ouvrir('USSD', 'USSD_GATEWAY_SECRET'));
+  app.post<{ Params: { id: string } }>('/v1/ussd/sessions/:id/input', saisir('USSD', 'USSD_GATEWAY_SECRET'));
+  app.post('/v1/ivr/sessions', ouvrir('SVI', 'SVI_GATEWAY_SECRET'));
+  app.post<{ Params: { id: string } }>('/v1/ivr/sessions/:id/input', saisir('SVI', 'SVI_GATEWAY_SECRET'));
   app.get('/v1/channel-sessions', async (req) => {
     const user = requireUser(req);
     authorize(user, 'canaux:sessions.read');

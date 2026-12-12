@@ -427,6 +427,9 @@ export class OperateursRakaPay {
         controls: this.rk.titres.controls.find((c) => c.module === MODULE_TICKETS).length,
       },
       reviews: admin || supervisor ? this.reviews.find((r) => r.operatorId === op.id) : [],
+      // Sécurité (12/2026) : ventes en attente de la référence du prestataire — l'exploitant seul les confirme.
+      pendingConfirmations: admin ? sales.filter((s) => s.confirmation === 'EN_ATTENTE_CONFIRMATION' && !this.privateConfirmations.findOne((c) => c.saleId === s.id))
+        .map((s) => ({ id: s.id, code: s.code, amount: s.amount, channel: s.channel, soldAt: s.soldAt, agentId: s.agentId })) : [],
       generatedAt: this.now().toISOString(),
     };
   }

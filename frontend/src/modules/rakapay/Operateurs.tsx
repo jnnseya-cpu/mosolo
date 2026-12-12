@@ -26,6 +26,7 @@ interface Mine { agentOf: { operatorId: string; name: string } | null; adminOf: 
 interface Group { key: string; count: number; amounts: MoneyJSON[] }
 interface Dashboard {
   operator: Operator; viewer: string; offers: Offer[]; agents: { userId: string; name: string; status: string }[];
+  pendingConfirmations?: { id: string; code: string; amount: MoneyJSON; channel: string; soldAt: string }[];
   privateCircuit: { settlement: string; sales: number; amounts: MoneyJSON[]; byZone: Group[]; byHour: Group[]; byAgent: Group[]; cancellations: number } | null;
   publicCircuit: { settlement: string; paidReferences: number; amounts: MoneyJSON[]; controls: number } | null;
 }
@@ -46,7 +47,7 @@ function useAction(reload: () => void) {
 const ask = (label: string) => { const m = window.prompt(label); return m && m.trim().length >= 5 ? m.trim() : null; };
 
 function OperatorSpace({ id }: { id: string }) {
-  const { user } = useApp();
+  const { user, fmtDate } = useApp();
   const dash = useApi(() => api<Dashboard>(`/v1/rakapay/operateurs/${id}/tableau`), [user?.id, id]);
   const { err, run } = useAction(dash.reload);
   const [name, setName] = useState('');
@@ -118,6 +119,18 @@ function OperatorSpace({ id }: { id: string }) {
           <p className="small">{d.privateCircuit.settlement}</p>
           <p className="small muted">Par zone : {d.privateCircuit.byZone.map((g) => `${g.key} (${g.count})`).join(', ') || '—'} · par heure : {d.privateCircuit.byHour.map((g) => `${g.key} h (${g.count})`).join(', ') || '—'}{d.privateCircuit.byAgent.length ? ` · par agent : ${d.privateCircuit.byAgent.map((g) => `${g.key} (${g.count})`).join(', ')}` : ''}</p>
         </div></div>
+      )}
+      {d.viewer === 'EXPLOITANT' && !!d.pendingConfirmations?.length && (
+        <div className="stack-sm">
+          <h3>Ventes à confirmer</h3>
+          <p className="hint">Sans la référence de transaction du prestataire, la vente reste en attente et aucune commission n’est créditée. L’agent vendeur ne confirme pas sa propre vente.</p>
+          <ul className="list-rows">{d.pendingConfirmations.map((s) => (
+            <li key={s.id} className="list-row">
+              <div className="min0"><p className="row-title">{s.code}</p><p className="small muted">{s.channel} · <Amounts list={[s.amount]} /> · {fmtDate(s.soldAt)}</p></div>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => { const r = window.prompt('Référence de transaction du prestataire')?.trim(); if (r) void run(`/v1/rakapay/ventes-privees/${s.id}/confirmation`, { providerTxnRef: r }); }}>Joindre la référence</button>
+            </li>
+          ))}</ul>
+        </div>
       )}
       {d.publicCircuit && <p className="small"><strong>Circuit public</strong> — {d.publicCircuit.paidReferences} référence(s) payée(s) · <Amounts list={d.publicCircuit.amounts} /> · {d.publicCircuit.settlement}</p>}
       <OperatorTools operatorId={id} viewer={d.viewer} offers={d.offers} agents={d.agents.filter((x) => x.status === 'ACTIF')} />

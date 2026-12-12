@@ -70,7 +70,10 @@ describe('USSD / SVI : numéro attesté par la passerelle, aucun oracle d’exis
     expect(ok.statusCode).toBe(201);
     expect(ok.json().simulated).toBe(false);
     const id = ok.json().sessionId as string;
-    for (const input of ['10', 'Ilunga Tshala', '1']) await post(`/v1/ussd/sessions/${id}/input`, { input });
+    // Chaque saisie passe aussi par la passerelle signée (audit du 12/12/2026).
+    for (const input of ['10', 'Ilunga Tshala', '1']) { const r = JSON.stringify({ input }); await post(`/v1/ussd/sessions/${id}/input`, r, { 'x-mosolo-signature': signe('secret-passerelle-ussd', r) }); }
+    const nonSigne = await post(`/v1/ussd/sessions/${id}/input`, { input: '0' });
+    expect(nonSigne.statusCode).toBe(403);
     expect(a.ctx.taxpayers.findByPhone('+243899777003')!.phoneVerifiedAt).toBeDefined();
   });
 
@@ -82,9 +85,10 @@ describe('USSD / SVI : numéro attesté par la passerelle, aucun oracle d’exis
     const s = (await post('/v1/ivr/sessions', raw, { 'x-mosolo-signature': signe('secret-passerelle-svi', raw) })).json();
     const avant = a.ctx.taxpayers.taxpayers.count();
     const sid = s.sessionId as string;
-    await post(`/v1/ivr/sessions/${sid}/input`, { input: '10' });
-    await post(`/v1/ivr/sessions/${sid}/input`, { input: 'Autre Personne' });
-    const fin = (await post(`/v1/ivr/sessions/${sid}/input`, { input: '1' })).json();
+    const svi = (input: string) => { const r = JSON.stringify({ input }); return post(`/v1/ivr/sessions/${sid}/input`, r, { 'x-mosolo-signature': signe('secret-passerelle-svi', r) }); };
+    await svi('10');
+    await svi('Autre Personne');
+    const fin = (await svi('1')).json();
     expect(fin.end).toBe(true);
     expect(fin.text).not.toMatch(/KIN-/);
     expect(a.ctx.taxpayers.taxpayers.count()).toBe(avant);

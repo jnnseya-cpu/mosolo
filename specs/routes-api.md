@@ -1,6 +1,6 @@
 # Catalogue des routes de l'API KINSHASA MOSOLO
 
-Généré depuis le code source (`tools/gen_routes.py`) : **1703 routes** dans 54 modules. Chaque route applique le point de décision des politiques (RBAC + ABAC) ; les erreurs suivent la RFC 9457. Le contrat détaillé des routes du socle figure dans `specs/openapi.yaml` et `specs/contrat-api.md` ; les règles d'accès de chaque module d'extension sont déclarées dans son fichier `policy.ts`.
+Généré depuis le code source (`tools/gen_routes.py`) : **1708 routes** dans 54 modules. Chaque route applique le point de décision des politiques (RBAC + ABAC) ; les erreurs suivent la RFC 9457. Le contrat détaillé des routes du socle figure dans `specs/openapi.yaml` et `specs/contrat-api.md` ; les règles d'accès de chaque module d'extension sont déclarées dans son fichier `policy.ts`.
 
 | Module | Routes |
 |---|---|
@@ -22,12 +22,12 @@ Généré depuis le code source (`tools/gen_routes.py`) : **1703 routes** dans 5
 | extension juridique | 11 |
 | extension opportunites | 32 |
 | extension parking | 74 |
-| extension pilotage | 172 |
+| extension pilotage | 173 |
 | extension plateforme | 25 |
 | extension postes | 29 |
 | extension preuves | 15 |
 | extension publicite | 52 |
-| extension rakapay | 53 |
+| extension rakapay | 54 |
 | extension recouvrement | 75 |
 | extension referentiel | 12 |
 | extension sanctions | 12 |
@@ -37,7 +37,7 @@ Généré depuis le code source (`tools/gen_routes.py`) : **1703 routes** dans 5
 | extension titres | 26 |
 | extension tresor | 43 |
 | extension vehicules-controle | 85 |
-| extension verticales | 194 |
+| extension verticales | 195 |
 | module ai | 3 |
 | module alerts | 1 |
 | module appeals | 12 |
@@ -53,7 +53,7 @@ Généré depuis le code source (`tools/gen_routes.py`) : **1703 routes** dans 5
 | module objects | 2 |
 | module payments | 15 |
 | module receipts | 2 |
-| module rules | 26 |
+| module rules | 28 |
 | module system | 3 |
 | module traduction | 2 |
 | module treasury | 8 |
@@ -994,6 +994,7 @@ Généré depuis le code source (`tools/gen_routes.py`) : **1703 routes** dans 5
 | POST | `/v1/pilotage/repartition/cles/:id/activation` |
 | POST | `/v1/pilotage/repartition/cles/:id/activation/decision` |
 | POST | `/v1/pilotage/repartition/cles/:id/convention` |
+| POST | `/v1/pilotage/repartition/cles/:id/convention/decision` |
 | GET | `/v1/pilotage/repartition/distributions` |
 | POST | `/v1/pilotage/repartition/propositions` |
 | GET | `/v1/pilotage/satisfaction` |
@@ -1202,6 +1203,7 @@ Généré depuis le code source (`tools/gen_routes.py`) : **1703 routes** dans 5
 | POST | `/v1/rakapay/tickets` |
 | POST | `/v1/rakapay/ventes-privees` |
 | POST | `/v1/rakapay/ventes-privees/:id/annulation` |
+| POST | `/v1/rakapay/ventes-privees/:id/confirmation` |
 | POST | `/v1/rakapay/wewa/conducteurs` |
 | POST | `/v1/rakapay/wewa/conducteurs/:id/affectation` |
 | POST | `/v1/rakapay/wewa/controles` |
@@ -1654,6 +1656,7 @@ Généré depuis le code source (`tools/gen_routes.py`) : **1703 routes** dans 5
 | GET | `/v1/verticales/avia/auto` |
 | GET | `/v1/verticales/avia/auto/executions` |
 | GET | `/v1/verticales/avia/auto/executions/:id` |
+| POST | `/v1/verticales/avia/auto/executions/:id/compensation/decision` |
 | POST | `/v1/verticales/avia/auto/executions/:id/observations` |
 | POST | `/v1/verticales/avia/auto/run` |
 | GET | `/v1/verticales/avia/cadre` |
@@ -1970,11 +1973,13 @@ Généré depuis le code source (`tools/gen_routes.py`) : **1703 routes** dans 5
 |---|---|
 | GET | `/v1/legal-instruments` |
 | POST | `/v1/legal-instruments/:id/abrogate` |
+| POST | `/v1/legal-instruments/:id/abrogation/decide` |
 | GET | `/v1/legal-instruments/completude` |
 | GET | `/v1/legal-rules` |
 | POST | `/v1/legal-rules` |
 | GET | `/v1/legal-rules/:id` |
 | POST | `/v1/legal-rules/:id/abrogate` |
+| POST | `/v1/legal-rules/:id/abrogation/decide` |
 | POST | `/v1/legal-rules/:id/approve` |
 | POST | `/v1/legal-rules/:id/archive-requests` |
 | GET | `/v1/legal-rules/:id/fiche-technique` |

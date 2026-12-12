@@ -262,6 +262,7 @@
   "ext.rakapay.operateurs.approvals": 0,
   "ext.rakapay.operateurs.offers": 0,
   "ext.rakapay.operateurs.privateCancellations": 0,
+  "ext.rakapay.operateurs.privateConfirmations": 0,
   "ext.rakapay.operateurs.privateSales": 0,
   "ext.rakapay.operateurs.productSales": 1,
   "ext.rakapay.operateurs.reviews": 0,

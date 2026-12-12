@@ -27,6 +27,8 @@ type Rule = RuleSheet & {
   /** Suspension ou levée proposée, en attente de l'approbation d'une seconde personne. */
   pendingSuspensionChange?: { kind: 'SUSPENSION' | 'LEVEE'; reason: string; authority?: string; proposedBy: string; proposedAt: string };
   abrogation?: { date: string; instrumentId: string; reason: string; by: string; at: string };
+  /** Abrogation proposée, en attente d'une seconde personne (audit du 12/12/2026). */
+  pendingAbrogation?: { date: string; abrogatedBy: string; reason: string; proposedBy: string; proposedAt: string };
   retroactivity?: { instrumentId: string; article: string; justification: string };
   supersededBy?: string; history?: HistoryEntry[];
   /** Avertissements de citation (texte abrogé cité, catégorie ACTE_REQUIS). */
@@ -140,6 +142,17 @@ function RuleLifecycle({ rule, instruments, onChanged }: { rule: Rule; instrumen
   const pending = rule.pendingSuspensionChange;
   const canApprove = !!pending && !!user && user.id !== pending.proposedBy && user.roles.some((r) => r === 'R15' || r === 'R16');
   const [decision, setDecision] = useState('');
+  const abrogationEnAttente = rule.pendingAbrogation;
+  const peutDeciderAbrogation = !!abrogationEnAttente && !!user && user.id !== abrogationEnAttente.proposedBy && user.roles.some((r) => r === 'R15' || r === 'R16');
+  async function deciderAbrogation(approve: boolean) {
+    setBusy(true); setMsg(null);
+    try {
+      await api(`/v1/legal-rules/${encodeURIComponent(rule.id)}/abrogation/decide`, { method: 'POST', body: { approve, reason: decision } });
+      setMsg({ ok: true, text: approve ? 'Abrogation approuvée : aucune liquidation à compter de la date.' : 'Abrogation refusée : la règle reste en vigueur.' });
+      setDecision('');
+      onChanged();
+    } catch (x) { setMsg({ ok: false, text: errText(x) }); } finally { setBusy(false); }
+  }
   async function decide(approve: boolean) {
     setBusy(true); setMsg(null);
     try {
@@ -169,13 +182,13 @@ function RuleLifecycle({ rule, instruments, onChanged }: { rule: Rule; instrumen
         const r = await api<{ obligationsToReview: { id: string; status: string; issuedOn: string }[] }>(`${base}/abrogate`, { method: 'POST', body: { date, instrumentId, reason } });
         setReview(r.obligationsToReview);
       }
-      setMsg({ ok: true, text: mode === 'suspend' ? 'Suspension proposée : sans effet tant qu’une seconde personne ne l’a pas approuvée.' : mode === 'lift' ? 'Levée proposée : sans effet tant qu’une seconde personne ne l’a pas approuvée.' : 'Abrogation enregistrée : aucune liquidation à compter de la date.' });
+      setMsg({ ok: true, text: mode === 'suspend' ? 'Suspension proposée : sans effet tant qu’une seconde personne ne l’a pas approuvée.' : mode === 'lift' ? 'Levée proposée : sans effet tant qu’une seconde personne ne l’a pas approuvée.' : 'Abrogation proposée : sans effet tant qu’une seconde personne (R15 ou R16) ne l’a pas approuvée.' });
       setMode('none'); setReason('');
       onChanged();
     } catch (x) { setMsg({ ok: false, text: errText(x) }); } finally { setBusy(false); }
   }
   const canSuspend = rule.status === 'ACTIVE' || rule.status === 'PUBLIEE';
-  const canAbrogate = ['APPROUVEE', 'PUBLIEE', 'ACTIVE', 'SUSPENDUE'].includes(rule.status) && !rule.abrogation;
+  const canAbrogate = ['APPROUVEE', 'PUBLIEE', 'ACTIVE', 'SUSPENDUE'].includes(rule.status) && !rule.abrogation && !rule.pendingAbrogation;
   return (
     <div className="stack">
       {rule.suspension && (
@@ -197,6 +210,21 @@ function RuleLifecycle({ rule, instruments, onChanged }: { rule: Rule; instrumen
               <div className="btn-row">
                 <button type="button" className="btn btn-primary btn-sm" disabled={busy || decision.trim().length < 5} onClick={() => void decide(true)}>Approuver</button>
                 <button type="button" className="btn btn-ghost btn-sm" disabled={busy || decision.trim().length < 5} onClick={() => void decide(false)}>Refuser</button>
+              </div>
+            </div>
+          )}
+        </div></div>
+      )}
+      {abrogationEnAttente && (
+        <div className="callout callout-info"><Icon name="users" size={18} /><div className="stack-sm">
+          <p className="row-title">Abrogation au {fmtDate(abrogationEnAttente.date)} proposée le {fmtDate(abrogationEnAttente.proposedAt, true)} — en attente d’une seconde personne</p>
+          <p className="small">Instrument <span className="mono">{abrogationEnAttente.abrogatedBy}</span> — {abrogationEnAttente.reason} <span className="muted">(proposée par {abrogationEnAttente.proposedBy})</span></p>
+          {peutDeciderAbrogation && (
+            <div className="stack-sm">
+              <label className="field"><span className="label">Motif de la décision</span><input value={decision} onChange={(e) => setDecision(e.target.value)} /></label>
+              <div className="btn-row">
+                <button type="button" className="btn btn-primary btn-sm" disabled={busy || decision.trim().length < 10} onClick={() => void deciderAbrogation(true)}>Approuver l’abrogation</button>
+                <button type="button" className="btn btn-ghost btn-sm" disabled={busy || decision.trim().length < 10} onClick={() => void deciderAbrogation(false)}>Refuser</button>
               </div>
             </div>
           )}

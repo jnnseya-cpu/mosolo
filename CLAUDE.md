@@ -220,4 +220,8 @@ données de démonstration.
   correction proposée par Claude sur étiquette `correction-auto` posée par une personne habilitée, jamais fusionnée
   automatiquement ; Dependabot, revue des dépendances, actions épinglées ; `SECURITY.md`. Aucun système n'est
   impénétrable : test d'intrusion indépendant, 2FA et protection de branche restent requis (annexe I, § I.72).
-
+- **Audit de sécurité approfondi (12/12/2026)** : chemin canonique contre les contournements par encodage ; portée,
+  objets et dates des mandats appliqués ; actions sensibles à une personne (rattachement de relevé, convention, compensation
+  AVIA, abrogation) devenues propositions + décision d'une seconde personne ; USSD/SVI signés ; OTP, connexion et clés
+  durcis ; aucune donnée personnelle envoyée à la traduction ; image Docker sans mode implicite. Contradictions signalées
+  (clés de paiement par R26 seul, NIF, `MOSOLO_DEMO_CREDENTIALS`, compensation AVIA, clés facultatives) — annexe I, § I.73.

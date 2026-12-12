@@ -76,5 +76,6 @@ EXPOSE 8080
 # Sonde de vie identique à celle de Render (healthCheckPath: /health) et de Cloud Run (sondes de démarrage et de vie).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-# Mode : premier argument (« production », « migrate »…), sinon MOSOLO_MODE, sinon « demo » (défaut historique).
+# Mode : premier argument (« demo », « production », « migrate »…), sinon MOSOLO_MODE ; sans l'un ni l'autre, refus de démarrer
+# (audit de sécurité du 12/12/2026 : plus de démonstration implicite).
 ENTRYPOINT ["/usr/local/bin/mosolo-entrypoint"]

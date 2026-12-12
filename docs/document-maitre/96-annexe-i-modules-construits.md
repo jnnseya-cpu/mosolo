@@ -2307,3 +2307,45 @@ détection du bouclier (détection seule, jamais un filtre de sortie), clés et 
 (jamais en production). (3) La revue des dépendances exige l'activation du « graphe des dépendances » dans les réglages du
 dépôt (propriétaire). Tests : `backend/test/durcissement-codeql.test.ts` (2).
 
+
+## I.73 Audit de sécurité approfondi et corrections (12/12/2026)
+
+Revue complète de la plateforme (authentification, accès et mandats, paiements et répartition, anti-fraude, données
+personnelles, canaux USSD/SVI, injections, flux CI). Rien n'est retiré : chaque correction ajoute un contrôle ou
+transforme une action directe en **proposition suivie de la décision d'une seconde personne** (même vocabulaire, mêmes
+circuits). Principales corrections :
+
+- **Contournement par encodage d'adresse** : chemin canonique (`core/chemin.ts`) pour toutes les décisions fondées sur
+  l'adresse (porte de démonstration, mTLS, limitation de débit, portail, DLP) ; le bouclier refuse les caractères non
+  réservés encodés (`ENCODAGE_CONTOURNEMENT`) ; une requête intersites est refusée sans compter pour le blocage ;
+  bouclier par préfixe IPv6 /64, mémoire plafonnée.
+- **Mandats et délégations** : la politique d'accès applique enfin la portée du mandat (consulter, déclarer, payer,
+  contester), ses objets et ses dates ; délégations futures « planifiées », territoire du délégué borné puis restauré.
+- **Authentification** : budget d'OTP SMS (10 par 24 h — à confirmer), réponse uniforme pour un identifiant inconnu,
+  scrypt asynchrone et limite par adresse (10 par minute — à confirmer), clé d'accès non enregistrable depuis une
+  session de secours, identifiants de démonstration refusés hors démonstration (sauf `MOSOLO_DEMO_CREDENTIALS`), image
+  Docker sans mode implicite, clé JWT exigée en production.
+- **Paiements et anti-fraude** : rattachement d'un relevé, remplacement de convention, compensation AVIA et abrogation
+  d'une règle deviennent des propositions décidées par une autre personne (écrans de décision ajoutés : registre
+  juridique, répartition, AVIA, appariements) ; vente privée RakaPay sans référence du prestataire « en attente », aucune
+  commission avant confirmation par l'exploitant (écran « Ventes à confirmer ») ; titres hors ligne invalides sans
+  signature, plaque ou commune du territoire ; domaine de signature distinct par usage ; Ed25519 lié à l'horodatage.
+- **Canaux USSD / SVI** : ouverture et saisies signées par la passerelle hors démonstration (`USSD_GATEWAY_SECRET`,
+  `SVI_GATEWAY_SECRET`), menu neutre, aucune vérification de numéro sans signature.
+- **Données personnelles** : transparence par devise et par trimestre clos seulement, gains d'autrui filtrés côté
+  serveur, caviardage (plaque, NIF, passeport, GPS) avant tout envoi à l'IA, plafond de traduction par adresse, aucune
+  donnée personnelle envoyée à la traduction automatique (D-15 : adresses, téléphones, NIF, plaques, montants, cellules
+  de données), purge du stockage d'écran sur appareil partagé.
+- **Injections** : échappement HTML des postes, cellules CSV neutralisées, garde SSRF des webhooks partenaires (adresse
+  résolue figée, aucune redirection), adresse de paiement limitée à l'origine, clés de prototype ignorées.
+- **Console des clés et flux CI** : MFA et authentification récente (15 min) pour toute clé, alerte au Trésor, à
+  l'audit et à la sécurité à tout changement de clé de paiement, entropie de la clé maîtresse, fichier signé ; flux
+  `correction-auto` et `securite-charge` durcis (jetons non conservés, entrées en variables).
+
+**Contradictions signalées au maître d'ouvrage** (aucune suppression, arbitrage demandé) : saisie des clés de paiement
+par R26 seul (décision du 01/10/2026, atténuée par MFA et alerte) ; unicité « un compte par organisation » contre
+l'appropriation d'un NIF par un tiers ; option `MOSOLO_DEMO_CREDENTIALS` ; validation de la compensation AVIA par le
+Trésor ; clés des points de paiement et d'intégrité encore facultatives en production ; jeton de session dans le
+stockage du navigateur ; procédure de perte de clé d'accès ; oracle « numéro déjà inscrit » à l'inscription.
+Tests : `securite-mandats`, `securite-delegations`, `securite-donnees-canaux`, `bouclier` (complétés) et les suites
+modifiées par les correctifs ; `frontend/test/securite-traduction-donnees.test.ts`.

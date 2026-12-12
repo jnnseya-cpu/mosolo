@@ -16,7 +16,7 @@ import { EmptyState, ErrorState, Loading } from '../../components/States';
 import { Icon } from '../../components/Icon';
 import { api, describeError } from '../../lib/api';
 import { monthLabel, qs, Section, useFmt } from './shared';
-import { ActForm, AutomationPanel, ControlsPanel, ConventionForm, ReserveModulesPanel, TableauPanel, type AutomationView, type ReportComplements } from './RepartitionComplements';
+import { ActForm, AutomationPanel, ControlsPanel, ConventionDecision, ConventionForm, ReserveModulesPanel, TableauPanel, type AutomationView, type ReportComplements } from './RepartitionComplements';
 import './pilotage.css';
 import { DonutViz, fmtCompact, fmtNombre, fmtTaux, KpiTile, LineAreaViz, ProgressMeter, VizFrame } from '../../components/viz';
 import { BarresParDevise, nombre, Tuiles, Visuels } from './visuels';
@@ -237,6 +237,7 @@ export function RepartitionView({ report, keyView, onDone }: { report: Repartiti
         {guard.canRecordAct && <p className="small muted">Enregistrement de l’acte : juriste vérificateur ou autorité de publication, sur référence d’un instrument en vigueur du registre et empreinte du document officiel.</p>}
         {guard.canRecordAct && <ActForm keyId={k.id} conditions={keyView.conditions} onDone={onDone} />}
         {has(user?.roles, 'R14', 'R16') && <ConventionForm keyId={k.id} current={report.automation?.convention ?? null} onDone={onDone} />}
+        {report.automation?.pendingConvention && has(user?.roles, 'R01', 'R05', 'R16') && <ConventionDecision keyId={k.id} pending={report.automation.pendingConvention} onDone={onDone} />}
       </Section>
 
       {report.automation && <AutomationPanel automation={report.automation} onDone={onDone} />}
