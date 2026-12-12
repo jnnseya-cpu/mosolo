@@ -14,6 +14,10 @@
  * API versionnée : /v1/partenaires/api/v1/… (REST/JSON). Aucune donnée nominative : statuts et agrégats seulement.
  */
 import { randomBytes } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { BlockList, isIP, type LookupFunction } from 'node:net';
 import type { FastifyRequest } from 'fastify';
 import type { AppContext } from '../../context.js';
 import { actorOf } from '../../core/audit.js';
@@ -94,10 +98,116 @@ export interface PartnerPrincipal { client: ApiClient; contract: InterfaceContra
 
 /** Transport des rappels : HTTP réel (production) ou journal de bac à sable (démonstration, tests). */
 export type WebhookTransport = (url: string, body: string, headers: Record<string, string>) => Promise<{ status: number }>;
-export const httpTransport: WebhookTransport = async (url, body, headers) => {
-  const r = await fetch(url, { method: 'POST', body, headers: { 'content-type': 'application/json', ...headers }, signal: AbortSignal.timeout(10_000) });
-  return { status: r.status };
-};
+
+// ─────────────────────────── protection SSRF des rappels sortants (audit du 12/12/2026) ───────────────────────────
+
+/** Tests automatisés (VITEST ou NODE_ENV=test) : seule situation où http://localhost est admis. */
+const enTestAutomatise = () => !!process.env.VITEST || process.env.NODE_ENV === 'test';
+
+/**
+ * Adresses interdites comme destination d'un rappel : privées, boucle locale, lien local, ULA, CGNAT (100.64/10),
+ * IPv6 « IPv4 mappée » ou NAT64, non spécifiée, multidiffusion et plages réservées.
+ */
+// Deux listes distinctes : BlockList compare une IPv4 aux règles IPv6 sous sa forme « mappée » (::ffff:a.b.c.d).
+const INTERDITES_V4 = (() => {
+  const b = new BlockList();
+  for (const [net, prefix] of [
+    ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12],
+    ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24],
+    ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
+  ] as const) b.addSubnet(net, prefix, 'ipv4');
+  return b;
+})();
+const INTERDITES_V6 = (() => {
+  const b = new BlockList();
+  for (const [net, prefix] of [
+    ['::', 96], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['100::', 64],
+    ['2001:db8::', 32], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8],
+  ] as const) b.addSubnet(net, prefix, 'ipv6');
+  return b;
+})();
+
+/** Vrai si l'adresse IP littérale est interdite comme destination d'un rappel sortant. */
+export function adresseRappelInterdite(ip: string): boolean {
+  const brut = ip.replace(/^\[|\]$/g, '').split('%')[0]!;
+  const famille = isIP(brut);
+  if (famille === 0) return true;
+  if (famille === 6 && /^::ffff:/i.test(brut)) return true; // IPv4 mappée : toujours refusée
+  return famille === 4 ? INTERDITES_V4.check(brut, 'ipv4') : INTERDITES_V6.check(brut, 'ipv6');
+}
+
+const estBoucleLocale = (host: string) => host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+
+/**
+ * Contrôle d'une adresse de rappel (à l'abonnement et avant chaque livraison) : URL analysée, https obligatoire, sans
+ * identifiants, hôte qui n'est pas une adresse IP interdite ; http://localhost admis seulement sous les tests. Renvoie
+ * un message (sans secret) ou null.
+ */
+export function controleAdresseRappel(raw: string, opts: { autoriserBoucleLocale?: boolean } = {}): string | null {
+  let u: URL;
+  try { u = new URL(raw); } catch { return 'Adresse de rappel invalide.'; }
+  const autoriserBoucle = opts.autoriserBoucleLocale ?? enTestAutomatise();
+  const host = u.hostname.toLowerCase();
+  if (u.username || u.password) return 'Adresse de rappel : identifiants dans l’URL refusés.';
+  if (u.protocol === 'http:' && estBoucleLocale(host) && autoriserBoucle) return null;
+  if (u.protocol !== 'https:') return 'Adresse de rappel HTTPS obligatoire.';
+  if (estBoucleLocale(host) || host.endsWith('.localhost')) return autoriserBoucle ? null : 'Adresse de rappel : boucle locale refusée.';
+  if (isIP(host.replace(/^\[|\]$/g, '')) !== 0 && adresseRappelInterdite(host)) return 'Adresse de rappel : adresse IP privée, locale ou réservée refusée.';
+  return null;
+}
+
+/**
+ * Résolution DNS contrôlée, utilisée par la connexion elle-même (aucune seconde résolution : pas de « DNS rebinding ») :
+ * TOUTES les adresses renvoyées doivent être publiques.
+ */
+function resolutionControlee(autoriserBoucle: boolean): LookupFunction {
+  return (hostname, options, callback) => {
+    void dnsLookup(hostname, { all: true, verbatim: true }).then((adresses) => {
+      const refusee = adresses.find((a) => adresseRappelInterdite(a.address) && !(autoriserBoucle && (a.address === '127.0.0.1' || a.address === '::1')));
+      if (adresses.length === 0 || refusee) {
+        callback(Object.assign(new Error('Destination du rappel refusée : adresse privée, locale ou réservée.'), { code: 'DESTINATION_REFUSEE' }), '', 4);
+        return;
+      }
+      if ((options as { all?: boolean }).all) (callback as unknown as (e: null, a: { address: string; family: number }[]) => void)(null, adresses);
+      else callback(null, adresses[0]!.address, adresses[0]!.family);
+    }, (e: unknown) => callback(e as NodeJS.ErrnoException, '', 4));
+  };
+}
+
+/**
+ * Transport HTTP réel des rappels : adresse contrôlée, résolution DNS contrôlée (toutes les adresses), redirections
+ * JAMAIS suivies (une réponse 3xx est un échec), délai de 10 s.
+ */
+export function creerTransportHttp(opts: { autoriserBoucleLocale?: boolean } = {}): WebhookTransport {
+  return async (url, body, headers) => {
+    const autoriserBoucle = opts.autoriserBoucleLocale ?? enTestAutomatise();
+    const probleme = controleAdresseRappel(url, { autoriserBoucleLocale: autoriserBoucle });
+    if (probleme) throw Object.assign(new Error(probleme), { code: 'DESTINATION_REFUSEE' });
+    const u = new URL(url);
+    const ipLitterale = u.hostname.replace(/^\[|\]$/g, '');
+    if (isIP(ipLitterale) !== 0 && adresseRappelInterdite(ipLitterale) && !(autoriserBoucle && estBoucleLocale(ipLitterale))) {
+      throw Object.assign(new Error('Destination du rappel refusée : adresse privée, locale ou réservée.'), { code: 'DESTINATION_REFUSEE' });
+    }
+    const req = u.protocol === 'https:' ? httpsRequest : httpRequest;
+    const status = await new Promise<number>((resolve, reject) => {
+      const r = req(u, {
+        method: 'POST', lookup: resolutionControlee(autoriserBoucle), timeout: 10_000,
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), ...headers },
+      }, (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      r.on('timeout', () => r.destroy(new Error('Délai dépassé (10 s).')));
+      r.on('error', reject);
+      r.end(body);
+    });
+    // Redirection : jamais suivie, comptée comme un échec de livraison.
+    if (status >= 300 && status < 400) throw Object.assign(new Error(`Redirection refusée (HTTP ${status}).`), { code: 'REDIRECTION_REFUSEE', status });
+    return { status };
+  };
+}
+
+export const httpTransport: WebhookTransport = creerTransportHttp();
 
 export class PartnerApiService {
   readonly contracts = new InMemoryRepository<InterfaceContract>();
@@ -305,6 +415,9 @@ export class PartnerApiService {
 
   subscribe(p: PartnerPrincipal, input: { url: string; events: PartnerEvent[] }) {
     if (!/^https:\/\//.test(input.url) && !/^http:\/\/(localhost|127\.0\.0\.1)/.test(input.url)) throw badRequest('HTTPS_REQUIRED', 'Adresse de rappel HTTPS obligatoire.');
+    // Audit du 12/12/2026 : URL analysée, sans identifiants, hôte non privé ; http://localhost réservé aux tests.
+    const probleme = controleAdresseRappel(input.url);
+    if (probleme) throw badRequest(/HTTPS/.test(probleme) ? 'HTTPS_REQUIRED' : 'CALLBACK_URL_REFUSED', probleme);
     const secret = randomSecret(32);
     const s = this.subscriptions.insert({ id: this.ids.next('ABO'), clientId: p.client.id, url: input.url, events: input.events, secret, status: 'ACTIF', createdAt: this.now() });
     this.ctx.audit.append({ actor: { kind: 'system', id: `client:${p.client.id}` }, action: 'plateforme.partner_webhook.subscribed', resourceType: 'webhook_subscription', resourceId: s.id, details: { events: s.events, urlSha256: sha256Hex(s.url) } });

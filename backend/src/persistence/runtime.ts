@@ -74,6 +74,12 @@ export interface RuntimeOptions {
   /** Ancre externe de la tête du journal d'audit (hors base). Obligatoire hors démonstration (voir boot.ts). */
   anchor?: AuditAnchorStore;
   /**
+   * Ancre ABSENTE alors que la base contient déjà des enregistrements d'audit (audit du 12/12/2026) : hors
+   * démonstration, démarrage refusé sauf réinitialisation explicite et motivée (défaut : variable
+   * MOSOLO_ANCRE_REINITIALISATION=<motif>), tracée dans la chaîne (`audit.anchor.reinitialised`).
+   */
+  anchorReinitialisationReason?: string;
+  /**
    * Nouvelle tentative après une écriture en échec : délai initial puis doublé à chaque échec, plafonné (défauts
    * 250 ms et 30 s — PAR DÉFAUT). Jamais de boucle serrée ; les tentatives continuent au plafond jusqu'à la reprise.
    */
@@ -235,6 +241,21 @@ export class PersistenceRuntime {
         });
       } else if (anchorRead) {
         this.opts.log?.('info', `Chaîne d'audit conforme à l'ancre externe (rang ${anchorRead.seq}).`);
+      } else if (persisted.length > 0) {
+        // Audit du 12/12/2026 : ancre absente mais journal déjà persisté — suppression de l'ancre (ou nouvel hôte sans
+        // elle) : la troncature ne serait plus détectable. Refus hors démonstration, sauf réinitialisation motivée.
+        const motif = (this.opts.anchorReinitialisationReason ?? process.env.MOSOLO_ANCRE_REINITIALISATION ?? '').trim();
+        if (!motif && !isDemoMode()) {
+          throw new ConfigurationError(
+            `Ancre externe de la chaîne d'audit ABSENTE (${this.opts.anchor.location}) alors que la base contient déjà ${persisted.length} enregistrement(s) d'audit : démarrage refusé. ` +
+              'Restaurez le fichier d’ancre, ou — après enquête — MOSOLO_ANCRE_REINITIALISATION=<motif explicite> (réinitialisation tracée dans le journal).',
+          );
+        }
+        warnings.push(`Ancre d'audit absente alors que ${persisted.length} enregistrement(s) d'audit existent : ${motif ? 'réinitialisation motivée' : 'démonstration'}.`);
+        ctx.audit.append({
+          actor: { kind: 'system', id: 'persistance' }, action: 'audit.anchor.reinitialised', resourceType: 'audit_chain', outcome: motif ? 'SUCCESS' : 'FAILURE',
+          details: { location: this.opts.anchor.location, persistedLength: persisted.length, motif: motif ? motif.slice(0, 500) : null, accepted: motif ? 'MOSOLO_ANCRE_REINITIALISATION' : 'demonstration' },
+        });
       } else {
         this.opts.log?.('warn', `Aucune ancre d'audit dans ${this.opts.anchor.location} : première mise en service (elle sera écrite au premier lot).`);
       }

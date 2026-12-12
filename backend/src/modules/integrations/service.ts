@@ -17,15 +17,17 @@
  *    source active est affichée — choix « par défaut — à confirmer par le maître d'ouvrage » ;
  *  - PRISE EN COMPTE SANS REDÉPLOIEMENT : les connecteurs relisent la configuration par le résolveur (empreinte).
  */
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import type { RoleCode } from '@mosolo/shared';
 import type { AuditLog } from '../../core/audit.js';
-import { isProduction, type User } from '../../core/auth.js';
+import type { AlertService } from '../alerts/service.js';
+import { ACR, isProduction, requireAcr, type User } from '../../core/auth.js';
 import type { Clock } from '../../core/clock.js';
 import { sha256Hex } from '../../core/crypto.js';
 import { ApiError, conflict, forbidden, notFound, unprocessable } from '../../core/errors.js';
-import { authorize } from '../../core/policy.js';
+import { assertDistinctPerson, authorize } from '../../core/policy.js';
 import { IdGenerator, InMemoryRepository } from '../../core/repository.js';
 import { parseEd25519PublicKey } from '../payments/connectors/bitripay.js';
 import { CONNECTOR_BASE_VARS, INVENTORY, variable, type FormatRule, type IntegrationVariable } from './inventory.js';
@@ -112,7 +114,7 @@ const MIN_SECRET_LENGTH = 16; // règle existante des secrets de rappel (context
 const isDemoValue = (v: string) => /^demo-/i.test(v.trim());
 
 /** Contrôle de format ; message sans jamais citer la valeur. */
-export function checkFormat(v: IntegrationVariable, value: string, opts: { production: boolean }): string | null {
+export function checkFormat(v: IntegrationVariable, value: string, opts: { production: boolean; demo?: boolean; test?: boolean }): string | null {
   const name = v.name;
   // Clé publique PEM : retours à la ligne admis (format standard) ; partout ailleurs, refusés.
   if (value !== value.trim() || (v.format !== 'CLE_PUBLIQUE_ED25519' && /[\r\n\t]/.test(value))) return `${name} : espaces ou retours à la ligne en début, en fin ou à l’intérieur refusés.`;
@@ -142,7 +144,9 @@ export function checkFormat(v: IntegrationVariable, value: string, opts: { produ
       try {
         const u = new URL(value);
         const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
-        if (u.protocol === 'https:' || (u.protocol === 'http:' && loopback && !opts.production)) return null;
+        // Audit du 12/12/2026 : adresse locale http admise SEULEMENT pendant les tests automatisés (VITEST ou
+        // NODE_ENV=test), jamais en démonstration ni en production.
+        if (u.protocol === 'https:' || (u.protocol === 'http:' && loopback && boucleLocaleAdmise(opts))) return null;
         return `${name} : adresse https attendue.`;
       } catch {
         return `${name} : URL invalide.`;
@@ -167,13 +171,62 @@ export function checkFormat(v: IntegrationVariable, value: string, opts: { produ
   return rules[v.format]();
 }
 
+/** Exécution sous les tests automatisés (VITEST ou NODE_ENV=test). */
+export function enTestAutomatise(env: Record<string, string | undefined> = process.env): boolean {
+  return !!env.VITEST || env.NODE_ENV === 'test';
+}
+
+/** Adresse locale (localhost, 127.0.0.1) : tests automatisés seulement, jamais en démonstration ni en production. */
+function boucleLocaleAdmise(opts: { production: boolean; demo?: boolean; test?: boolean }): boolean {
+  if (opts.production) return false;
+  return opts.test ?? enTestAutomatise();
+}
+
+/** Âge maximal de l'authentification renforcée pour écrire dans la console (minutes, par défaut — à confirmer). */
+export const CLES_AUTH_RECENTE_MINUTES = 15;
+
+/** Plafond maximal du nombre quotidien d'appels à l'IA externe saisi dans la console (par défaut — à confirmer). */
+export const IA_PLAFOND_JOUR_MAX = 1000;
+
+/**
+ * Variables critiques pour l'argent (audit du 12/12/2026) : clés et réglages des passerelles de paiement, secrets de
+ * webhook, alias des comptes de règlement / bénéficiaires. Chaque changement lève une alerte ÉLEVÉE (sans valeur)
+ * adressée au Trésor (R17), au gestionnaire du coffre des bénéficiaires (R19) et à la sécurité (R28).
+ */
+export function estVariablePaiementCritique(name: string): boolean {
+  return /^(BITRIPAY|KODA)_/.test(name) || /_WEBHOOK_SECRET$/.test(name) || /SETTLEMENT|BENEFICIA|ALIAS/.test(name);
+}
+export const ROLES_ALERTE_PAIEMENT: RoleCode[] = ['R17', 'R19', 'R28'];
+
+/** Variables d'adresse de retour (succès, annulation…) : même origine que MOSOLO_PUBLIC_URL, ou vide. */
+const estAdresseDeRetour = (name: string) => /_(SUCCESS|RETURN|CANCEL|FAILURE|ERROR)_URL$/.test(name);
+
 /** Hôtes admis pour les adresses d'API saisies dans la console (l'environnement peut toujours les remplacer). */
 const HOTES_PRESTATAIRES: Record<string, string> = { BITRIPAY_BASE_URL: 'bitripay.com', KODA_BASE_URL: 'kodajnn.com' };
 /** Contrôles de signature et de confirmation : décision du 29/09/2026, jamais désactivables depuis la console. */
 const CONTROLES_EXIGES = new Set(['BITRIPAY_HMAC_REQUIRED', 'BITRIPAY_ED25519_REQUIRED', 'BITRIPAY_RESOLUTION_CHECK']);
 /** Clés réelles dont la présence dans l'environnement verrouille la console d'une démonstration publique. */
 const CLES_REELLES = ['BITRIPAY_API_KEY', 'KODA_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'];
+/** Groupes verrouillés historiquement (24/10/2026) ; depuis l'audit du 12/12/2026, TOUS les groupes le sont. */
 const GROUPES_VERROUILLES_EN_DEMO = new Set(['bitripay', 'koda', 'plateforme', 'ia']);
+/**
+ * Toute clé d'API réelle d'un prestataire (paiement, IA, communications : variables secrètes *_API_KEY et
+ * *_PROVIDER_KEY de l'inventaire), en plus de la liste historique. Les secrets de webhook n'en sont pas.
+ */
+function clesReellesPresentes(env: (n: string) => string | undefined): boolean {
+  if (CLES_REELLES.some((n) => env(n))) return true;
+  return INVENTORY.some((v) => v.secret && /_(API_KEY|PROVIDER_KEY)$/.test(v.name) && !!env(v.name));
+}
+/** Démonstration joignable publiquement : MOSOLO_PUBLIC_URL de l'environnement désigne un hôte qui n'est pas local. */
+function adressePubliqueNonLocale(env: (n: string) => string | undefined): boolean {
+  const u = env('MOSOLO_PUBLIC_URL');
+  if (!u) return false;
+  try {
+    return !['localhost', '127.0.0.1', '[::1]'].includes(new URL(u).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Garde-fous de la console (audit de sécurité du 24/10/2026), en plus du contrôle de format — message sans valeur :
@@ -184,35 +237,79 @@ const GROUPES_VERROUILLES_EN_DEMO = new Set(['bitripay', 'koda', 'plateforme', '
  *    fournie par l'environnement, les variables de paiement, d'adresse publique et d'IA ne se changent plus depuis la
  *    console — l'environnement du serveur fait foi.
  */
-export function gardeConsole(v: IntegrationVariable, kind: 'DEFINIR' | 'RETIRER', value: string | undefined, ctx: { demo: boolean; production: boolean; env: (n: string) => string | undefined; demoProtegee?: boolean }): string | null {
+export function gardeConsole(v: IntegrationVariable, kind: 'DEFINIR' | 'RETIRER', value: string | undefined, ctx: { demo: boolean; production: boolean; env: (n: string) => string | undefined; demoProtegee?: boolean; test?: boolean; publicUrl?: string | undefined }): string | null {
   // Démonstration protégée par un mot de passe d'accès (MOSOLO_DEMO_ACCESS_PASSWORD) : elle n'est plus « publique ».
   if (ctx.demo && !ctx.demoProtegee && GROUPES_VERROUILLES_EN_DEMO.has(v.group) && CLES_REELLES.some((n) => ctx.env(n))) {
     return `${v.name} : démonstration publique avec des clés réelles dans l’environnement — modification depuis la console refusée ; modifier l’environnement du serveur.`;
+  }
+  // Audit du 12/12/2026 : démonstration publique (sans mot de passe d'accès) avec une clé réelle d'un prestataire dans
+  // l'environnement, ou joignable à une adresse publique : AUCUNE écriture de la console, pour TOUS les groupes.
+  if (ctx.demo && !ctx.demoProtegee && (clesReellesPresentes(ctx.env) || adressePubliqueNonLocale(ctx.env))) {
+    return `${v.name} : démonstration publique (sans mot de passe d’accès) avec une clé réelle dans l’environnement ou une adresse publique — toute écriture de la console est refusée, pour tous les groupes ; modifier l’environnement du serveur ou protéger la démonstration (MOSOLO_DEMO_ACCESS_PASSWORD).`;
   }
   if (kind !== 'DEFINIR' || value === undefined) return null;
   const hote = HOTES_PRESTATAIRES[v.name];
   if (hote) {
     let h: string;
     try { h = new URL(value).hostname.toLowerCase(); } catch { return null; } // le contrôle de format signale l'URL invalide
-    const boucle = ['localhost', '127.0.0.1', '[::1]'].includes(h) && !ctx.production;
+    const boucle = ['localhost', '127.0.0.1', '[::1]'].includes(h) && boucleLocaleAdmise(ctx);
     if (!boucle && h !== hote && !h.endsWith(`.${hote}`)) return `${v.name} : seule une adresse du prestataire (${hote}) est admise depuis la console.`;
   }
   if (CONTROLES_EXIGES.has(v.name) && /^(false|0|non|no)$/i.test(value.trim())) {
     return `${v.name} : contrôle exigé (décision du 29/09/2026) — il ne peut pas être désactivé depuis la console.`;
   }
   if (v.name === 'MOSOLO_IA_PLAFOND_JOUR' && !/^\d{1,6}$/.test(value.trim())) return `${v.name} : nombre entier attendu (0 = IA externe coupée).`;
+  // Plafond borné (audit du 12/12/2026) : au plus IA_PLAFOND_JOUR_MAX appels par jour (par défaut — à confirmer).
+  if (v.name === 'MOSOLO_IA_PLAFOND_JOUR' && Number(value.trim()) > IA_PLAFOND_JOUR_MAX) return `${v.name} : au plus ${IA_PLAFOND_JOUR_MAX} appels par jour (par défaut — à confirmer par le maître d’ouvrage).`;
+  // Adresse de retour après paiement : même origine que l'adresse publique de la plateforme (sinon redirection ouverte).
+  if (estAdresseDeRetour(v.name)) {
+    let origine: string | null;
+    try { origine = ctx.publicUrl ? new URL(ctx.publicUrl).origin : null; } catch { origine = null; }
+    let cible: string;
+    try { cible = new URL(value).origin; } catch { return null; } // le contrôle de format signale l'URL invalide
+    if (!origine) return `${v.name} : définir d’abord MOSOLO_PUBLIC_URL — l’adresse de retour doit être sur la même origine que la plateforme (ou rester vide).`;
+    if (cible !== origine) return `${v.name} : l’adresse de retour doit être sur la même origine que MOSOLO_PUBLIC_URL (ou rester vide).`;
+  }
   return null;
 }
 
-/** Lecture de la clé maîtresse (32 octets, hexadécimal ou base64) ; `null` si absente, erreur si mal formée. */
-export function parseMasterKey(raw: string | undefined): Buffer | null {
+/** Nombre minimal d'octets distincts dans une clé maîtresse de 32 octets (une clé aléatoire en compte environ 30). */
+export const MASTER_KEY_MIN_DISTINCT = 16;
+
+/**
+ * Lecture de la clé maîtresse (32 octets, hexadécimal ou base64) ; `null` si absente, erreur si mal formée.
+ * Audit du 12/12/2026 : une clé faible (octets tous identiques, moins de 16 valeurs d'octet distinctes) est refusée.
+ * Seuls les tests automatisés (VITEST) admettent des clés de test lisibles, sauf `exigerForte: true`.
+ */
+export function parseMasterKey(raw: string | undefined, opts: { exigerForte?: boolean } = {}): Buffer | null {
   const v = raw?.trim();
   if (!v) return null;
-  if (/^[0-9a-fA-F]{64}$/.test(v)) return Buffer.from(v, 'hex');
-  const b = Buffer.from(v, 'base64');
-  if (b.length === 32) return b;
-  throw new ApiError(500, 'CONFIG_MASTER_KEY_INVALID', 'MOSOLO_CONFIG_MASTER_KEY invalide : 32 octets attendus (64 caractères hexadécimaux ou base64).');
+  let key: Buffer | null = null;
+  if (/^[0-9a-fA-F]{64}$/.test(v)) key = Buffer.from(v, 'hex');
+  else {
+    const b = Buffer.from(v, 'base64');
+    if (b.length === 32) key = b;
+  }
+  if (!key) throw new ApiError(500, 'CONFIG_MASTER_KEY_INVALID', 'MOSOLO_CONFIG_MASTER_KEY invalide : 32 octets attendus (64 caractères hexadécimaux ou base64).');
+  const exigerForte = opts.exigerForte ?? !process.env.VITEST;
+  if (exigerForte && new Set(key).size < MASTER_KEY_MIN_DISTINCT) {
+    throw new ApiError(500, 'CONFIG_MASTER_KEY_WEAK', `MOSOLO_CONFIG_MASTER_KEY trop faible : au moins ${MASTER_KEY_MIN_DISTINCT} valeurs d’octet distinctes attendues sur 32 (générer une clé aléatoire, ex. « openssl rand -hex 32 »).`);
+  }
+  return key;
 }
+
+/** JSON canonique (clés triées, récursif) : base de l'authentification du fichier des clés. */
+export function jsonCanonique(x: unknown): string {
+  if (Array.isArray(x)) return `[${x.map(jsonCanonique).join(',')}]`;
+  if (x && typeof x === 'object') {
+    return `{${Object.keys(x as Record<string, unknown>).filter((k) => (x as Record<string, unknown>)[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${jsonCanonique((x as Record<string, unknown>)[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(x);
+}
+
+/** Format du fichier des clés : version 2 = document authentifié (HMAC-SHA256) ; version 1 = ancien, sans MAC. */
+export const CONSOLE_FILE_FORMAT = 'mosolo-console/2';
+const CONSOLE_FILE_FORMAT_ANCIEN = 'mosolo-console/1';
 
 export interface IntegrationConfigOptions {
   /** Environnement des connecteurs de paiement (injectable en test) ; défaut : process.env. */
@@ -246,10 +343,14 @@ export class IntegrationConfigService {
   private cache: { fp: string; values: Map<string, string> } | null = null;
   /** Abonnés aux changements approuvés (canaux de communication…). */
   private readonly listeners: (() => void)[] = [];
+  /** Alertes de sécurité (branchées par les routes) : changement d'une variable critique pour l'argent. */
+  private alerter: Pick<AlertService, 'raise'> | null = null;
+  /** Fichier des clés refusé (authentification en échec) : copie conservée avant toute réécriture. */
+  private fichierRefuse = false;
 
   constructor(private readonly clock: Clock, private readonly audit: AuditLog, private readonly opts: IntegrationConfigOptions) {
     const env = opts.processEnv ?? process.env;
-    const key = parseMasterKey(env.MOSOLO_CONFIG_MASTER_KEY);
+    const key = parseMasterKey(env.MOSOLO_CONFIG_MASTER_KEY, { exigerForte: !env.VITEST });
     if (key) {
       this.masterKey = key;
       this.masterKeyState = 'PRESENTE';
@@ -266,6 +367,29 @@ export class IntegrationConfigService {
 
   onChange(fn: () => void): void {
     this.listeners.push(fn);
+  }
+
+  /**
+   * Authentification renforcée (mot de passe + TOTP, niveau MFA) ET récente (moins de CLES_AUTH_RECENTE_MINUTES) pour
+   * proposer ou appliquer une valeur. En démonstration par en-tête (aucun contexte d'authentification), levée comme
+   * partout ailleurs (requireAcr).
+   */
+  private exigerAuthentificationRecente(user: User): void {
+    requireAcr(user, ACR.MFA);
+    if (!user.auth) return;
+    const age = this.clock.now().getTime() - Date.parse(user.auth.authTime);
+    if (!Number.isFinite(age) || age > CLES_AUTH_RECENTE_MINUTES * 60_000) {
+      throw forbidden('RECENT_AUTH_REQUIRED', `Clés et raccordements : authentification renforcée de moins de ${CLES_AUTH_RECENTE_MINUTES} minutes exigée — reconnectez-vous (mot de passe + code TOTP).`, { maxAgeMinutes: CLES_AUTH_RECENTE_MINUTES });
+    }
+  }
+
+  /** Branche le service d'alertes (Trésor R17, coffre R19, sécurité R28 notifiés des changements critiques). */
+  brancherAlertes(alerter: IntegrationConfigService['alerter']): void {
+    this.alerter = alerter;
+  }
+
+  private get envProcessus(): Record<string, string | undefined> {
+    return this.opts.processEnv ?? process.env;
   }
 
   /** Applique les effets vivants (après une approbation ou une restauration de la persistance). */
@@ -354,13 +478,20 @@ export class IntegrationConfigService {
   // ------------------------------------------------------------------ circuit à deux personnes
   propose(user: User, name: string, input: { kind: ProposalKind; value?: string; motif: string }): ProposalView {
     authorize(user, 'integration.propose');
+    // Audit du 12/12/2026 : authentification renforcée récente exigée pour proposer ou appliquer une valeur (le
+    // super-administrateur reste seul à décider — décision du 01/10/2026).
+    this.exigerAuthentificationRecente(user);
     const meta = variable(name);
     if (!meta) throw notFound('UNKNOWN_VARIABLE', `Variable inconnue de l’inventaire : ${name}`);
     if (meta.effect === 'ENVIRONNEMENT_SEUL') {
       throw conflict('ENVIRONMENT_ONLY', `${name} ne peut être définie que dans l’environnement (lue au démarrage ou clé interne du socle).`);
     }
     if (!this.masterKey) throw this.noMasterKey();
-    const garde = gardeConsole(meta, input.kind, input.value?.trim(), { demo: this.opts.demo, production: isProduction(this.opts.processEnv ?? process.env), env: (n) => this.baseEnv(n), demoProtegee: (this.opts.processEnv ?? process.env).MOSOLO_DEMO_ACCESS_PASSWORD?.trim().length ? true : false });
+    const garde = gardeConsole(meta, input.kind, input.value?.trim(), {
+      demo: this.opts.demo, production: isProduction(this.envProcessus), env: (n) => this.baseEnv(n),
+      demoProtegee: this.envProcessus.MOSOLO_DEMO_ACCESS_PASSWORD?.trim().length ? true : false,
+      test: enTestAutomatise(this.envProcessus), publicUrl: this.value('MOSOLO_PUBLIC_URL'),
+    });
     if (garde) {
       this.audit.append({
         actor: { kind: 'user', id: user.id, roles: user.roles }, action: 'integration.config.refused', resourceType: 'integration_variable', resourceId: name,
@@ -374,7 +505,7 @@ export class IntegrationConfigService {
       // Copier-coller (02/10/2026) : espaces et retours à la ligne en début et en fin retirés avant contrôle ; ceux de
       // l'intérieur restent refusés (sauf clé PEM).
       const value = input.value.trim();
-      const problem = checkFormat(meta, value, { production: isProduction(this.opts.processEnv ?? process.env) });
+      const problem = checkFormat(meta, value, { production: isProduction(this.envProcessus), demo: this.opts.demo, test: enTestAutomatise(this.envProcessus) });
       if (problem) {
         this.audit.append({
           actor: { kind: 'user', id: user.id, roles: user.roles }, action: 'integration.config.refused', resourceType: 'integration_variable', resourceId: name,
@@ -409,10 +540,22 @@ export class IntegrationConfigService {
 
   approve(user: User, proposalId: string, motif?: string): { proposal: ProposalView; effective: boolean; activeSource: ActiveSource } {
     authorize(user, 'integration.approve');
+    this.exigerAuthentificationRecente(user); // audit du 12/12/2026 : authentification renforcée pour appliquer une valeur
     const p = this.proposals.get(proposalId);
     if (!p) throw notFound('PROPOSAL_NOT_FOUND', 'Proposition inconnue.');
     if (p.status !== 'EN_ATTENTE') throw conflict('PROPOSAL_NOT_PENDING', `Proposition déjà ${p.status.toLowerCase()}.`);
-    if (p.proposedBy === user.id) {
+    // Règle des deux personnes (circuit réactivable) : la PERSONNE, pas seulement le compte (assertDistinctPerson :
+    // deux comptes d'une même personne sont une seule personne — audit du 12/12/2026).
+    let memePersonne = p.proposedBy === user.id;
+    if (!memePersonne) {
+      try {
+        assertDistinctPerson(user.id, [p.proposedBy], 'Règle des deux personnes : la personne qui a proposé ne peut pas approuver sa propre proposition.');
+      } catch (e) {
+        if (!(e instanceof ApiError)) throw e;
+        memePersonne = true;
+      }
+    }
+    if (memePersonne) {
       this.audit.append({
         actor: { kind: 'user', id: user.id, roles: user.roles }, action: 'integration.config.refused', resourceType: 'integration_variable', resourceId: p.variable,
         outcome: 'DENIED', details: { proposalId: p.id, reason: 'MEME_PERSONNE' },
@@ -440,6 +583,16 @@ export class IntegrationConfigService {
       actor: { kind: 'user', id: user.id, roles: user.roles }, action: 'integration.config.approved', resourceType: 'integration_variable', resourceId: p.variable,
       details: { proposalId: p.id, variable: p.variable, kind: p.kind, version: next.version, proposedBy: p.proposedBy, approbationUnique: p.proposedBy === user.id, activeSource, note: 'Valeur jamais journalisée.' },
     });
+    // Variable critique pour l'argent : alerte ÉLEVÉE au Trésor (R17), au coffre des bénéficiaires (R19) et à la
+    // sécurité (R28), à CHAQUE changement — jamais la valeur (audit du 12/12/2026).
+    if (estVariablePaiementCritique(p.variable)) {
+      this.alerter?.raise({
+        type: 'PAYMENT_KEY_CHANGED', severity: 'HIGH', source: 'cles-raccordements',
+        detail: `Changement de la variable de paiement ${p.variable} (${p.kind === 'DEFINIR' ? 'définie' : 'retirée'}, version ${next.version}) par ${user.id} — valeur jamais communiquée.`,
+        context: { variable: p.variable, kind: p.kind, version: next.version, proposalId: p.id, by: user.id },
+        actor: { kind: 'user', id: user.id, roles: user.roles }, notifyRoles: ROLES_ALERTE_PAIEMENT,
+      });
+    }
     this.applyLiveEffects();
     return { proposal: this.proposalView(decided), effective: activeSource === 'CONSOLE' || (p.kind === 'RETIRER' && activeSource !== 'ENVIRONNEMENT'), activeSource };
   }
@@ -494,16 +647,43 @@ export class IntegrationConfigService {
     const f = this.cheminFichier();
     if (!f || this.masterKeyState !== 'PRESENTE' || !existsSync(f)) return;
     try {
-      const doc = JSON.parse(readFileSync(f, 'utf8')) as { format?: string; keyId?: string; values?: ConsoleValue[] };
-      if (doc.format !== 'mosolo-console/1' || !Array.isArray(doc.values)) throw new Error('format inconnu');
+      const doc = JSON.parse(readFileSync(f, 'utf8')) as { format?: string; keyId?: string; values?: ConsoleValue[]; mac?: string };
+      if ((doc.format !== CONSOLE_FILE_FORMAT && doc.format !== CONSOLE_FILE_FORMAT_ANCIEN) || !Array.isArray(doc.values)) throw new Error('format inconnu');
       if (doc.keyId !== this.keyId) {
         this.persistanceDetail = { active: false, detail: 'Fichier des clés illisible : il a été chiffré avec une autre clé maîtresse (MOSOLO_CONFIG_MASTER_KEY a changé). Ressaisir les valeurs.' };
         return;
+      }
+      // Audit du 12/12/2026 : le document entier est authentifié (HMAC dérivé de la clé maîtresse, JSON canonique
+      // version comprise). Échec ⇒ AUCUNE valeur rechargée (refus net), copie conservée avant toute réécriture.
+      let migration = false;
+      if (doc.format === CONSOLE_FILE_FORMAT) {
+        const attendu = this.macFichier({ format: doc.format, keyId: doc.keyId, values: doc.values });
+        const recu = typeof doc.mac === 'string' ? Buffer.from(doc.mac, 'hex') : Buffer.alloc(0);
+        if (recu.length !== attendu.length || !timingSafeEqual(recu, attendu)) {
+          this.fichierRefuse = true;
+          this.persistanceDetail = { active: false, detail: 'Fichier des clés REFUSÉ : son authentification (HMAC) a échoué — fichier modifié hors de la plateforme. Aucune valeur n’a été rechargée ; vérifier le serveur puis ressaisir les valeurs.' };
+          this.audit.append({
+            actor: { kind: 'system', id: 'cles-raccordements' }, action: 'integration.console.fichier.refuse', resourceType: 'integration_console', resourceId: 'fichier',
+            outcome: 'DENIED', details: { reason: 'MAC_INVALIDE' },
+          });
+          return;
+        }
+      } else {
+        // Ancien format sans MAC : accepté UNE fois, puis réécrit authentifié (journalisé).
+        migration = true;
       }
       for (const v of doc.values) {
         if (!variable(v.id)) continue;
         if (this.values.get(v.id)) this.values.update(v);
         else this.values.insert(v);
+      }
+      if (migration) {
+        this.audit.append({
+          actor: { kind: 'system', id: 'cles-raccordements' }, action: 'integration.console.fichier.migre', resourceType: 'integration_console', resourceId: 'fichier',
+          details: { de: CONSOLE_FILE_FORMAT_ANCIEN, vers: CONSOLE_FILE_FORMAT, note: 'Ancien fichier sans authentification accepté une fois puis réécrit avec HMAC.' },
+        });
+        console.warn('[cles-raccordements] Fichier des clés à l’ancien format (sans HMAC) : accepté une fois et réécrit authentifié.');
+        this.ecrireFichier();
       }
       this.applyLiveEffects();
     } catch (e) {
@@ -511,15 +691,29 @@ export class IntegrationConfigService {
     }
   }
 
-  /** Écriture atomique (fichier temporaire puis renommage, droits 600). Une erreur est signalée, jamais la valeur. */
+  /** HMAC-SHA256 du document (clé dérivée de la clé maîtresse, distincte de la clé de chiffrement). */
+  private macFichier(doc: { format: string; keyId: string | null | undefined; values: unknown }): Buffer {
+    if (!this.masterKey) throw this.noMasterKey();
+    const cleMac = createHmac('sha256', this.masterKey).update('mosolo-console-mac/v1').digest();
+    return createHmac('sha256', cleMac).update(jsonCanonique(doc), 'utf8').digest();
+  }
+
+  /** Écriture atomique (fichier temporaire au nom aléatoire puis renommage, droits 600, dossier 700), document authentifié. */
   private ecrireFichier(): void {
     const f = this.cheminFichier();
     if (!f || this.masterKeyState !== 'PRESENTE') return;
     try {
-      mkdirSync(dirname(f), { recursive: true });
-      const tmp = `${f}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ format: 'mosolo-console/1', keyId: this.keyId, values: this.values.all() }), { mode: 0o600 });
+      mkdirSync(dirname(f), { recursive: true, mode: 0o700 });
+      // Fichier refusé au démarrage : une copie est conservée pour l'enquête avant la première réécriture.
+      if (this.fichierRefuse && existsSync(f)) {
+        copyFileSync(f, `${f}.refuse-${randomBytes(4).toString('hex')}`);
+        this.fichierRefuse = false;
+      }
+      const tmp = `${f}.${randomBytes(8).toString('hex')}.tmp`;
+      const doc = { format: CONSOLE_FILE_FORMAT, keyId: this.keyId, values: this.values.all() };
+      writeFileSync(tmp, JSON.stringify({ ...doc, mac: this.macFichier(doc).toString('hex') }), { mode: 0o600, flag: 'wx' });
       renameSync(tmp, f);
+      chmodSync(f, 0o600);
       this.persistanceDetail = null;
     } catch (e) {
       this.persistanceDetail = { active: false, detail: `Écriture du fichier des clés impossible (${e instanceof Error ? e.message : 'erreur'}) : la valeur est appliquée mais sera perdue au redémarrage.` };

@@ -23,9 +23,13 @@ concurrency:
 
 jobs:
   proposer:
+    # Garde supplémentaire (audit du 12/12/2026) : seuls le propriétaire, les membres et les collaborateurs du dépôt
+    # peuvent déclencher le flux (association de l'auteur du ticket ou du commentaire), en plus du contrôle de l'action.
     if: >-
-      (github.event_name == 'issues' && github.event.label.name == 'correction-auto') ||
-      (github.event_name == 'issue_comment' && !github.event.issue.pull_request && contains(github.event.comment.body, '@claude'))
+      (github.event_name == 'issues' && github.event.label.name == 'correction-auto' &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) ||
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request && contains(github.event.comment.body, '@claude') &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -44,6 +48,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          # Le jeton GITHUB_TOKEN n'est pas laissé dans la configuration git du dépôt cloné (audit du 12/12/2026).
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -67,5 +73,5 @@ jobs:
             - Si la correction exige une décision humaine (règle métier, taux, droits), explique-le dans le ticket sans coder.
           claude_args: >-
             --max-turns 40
-            --allowedTools "Read,Glob,Grep,Edit,Write,Bash(npm ci:*),Bash(npm run typecheck:*),Bash(npm run lint:*),Bash(npm test:*),Bash(npm run build:*),Bash(npm run verrou:*),Bash(npm exec:*),Bash(npx vitest:*),Bash(python3 tools/gen_routes.py),Bash(python3 tools/verrou.py:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*)"
-            --disallowedTools "Edit(.github/**),Write(.github/**),Edit(infra/**),Write(infra/**),Bash(curl:*),Bash(wget:*)"
+            --allowedTools "Read,Glob,Grep,Edit,Write,Bash(npm ci:*),Bash(npm run typecheck:*),Bash(npm run lint:*),Bash(npm test:*),Bash(npm run build:*),Bash(npm run verrou:*),Bash(npx vitest:*),Bash(python3 tools/gen_routes.py),Bash(python3 tools/verrou.py:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*)"
+            --disallowedTools "Edit(.github/**),Write(.github/**),Edit(infra/**),Write(infra/**),Edit(package.json),Write(package.json),Edit(package-lock.json),Write(package-lock.json),Edit(**/package.json),Write(**/package.json),Edit(**/vitest.config.*),Write(**/vitest.config.*),Edit(**/vite.config.*),Write(**/vite.config.*),Edit(eslint.config.*),Write(eslint.config.*),Edit(tools/**),Write(tools/**),Edit(Dockerfile),Write(Dockerfile),Edit(**/Dockerfile),Write(**/Dockerfile),Edit(.claude/**),Write(.claude/**),Edit(CLAUDE.md),Write(CLAUDE.md),Bash(curl:*),Bash(wget:*),Bash(npm exec:*)"

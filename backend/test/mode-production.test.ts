@@ -103,6 +103,8 @@ describe('Mode production : démarrage refusé sans base de données ni secrets'
     expect(() => assertBootSecrets({
       NODE_ENV: 'production', ...keys(), DATABASE_URL: 'postgres://mosolo@db/mosolo',
       MOSOLO_AUDIT_HMAC_KEY: 'cle-audit-reelle-de-test-0123456789abcdef', MOSOLO_AUDIT_ANCHOR_PATH: '/var/lib/mosolo/ancre.json',
+      // Clé des jetons de session exigée en production depuis l'audit du 12/12/2026 (jamais de clé éphémère).
+      MOSOLO_JWT_PRIVATE_KEY: pem(),
     })).not.toThrow();
     // --demo ne lève pas le contrôle en production (le mode démonstration y est toujours inactif).
     expect(() => assertBootSecrets({ NODE_ENV: 'production', MOSOLO_DEMO_MODE: 'true', ...keys() })).toThrow(ConfigurationError);

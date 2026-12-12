@@ -6,6 +6,7 @@
  *    (défaut : démo DÉSACTIVÉE) et jamais lorsque NODE_ENV=production (démarrage refusé, voir `assertSafeDeployment`).
  * Cible de production : IdP OIDC souverain (Keycloak) + clés d'accès (passkeys) pour les rôles sensibles.
  */
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { hasIncompatibility, ROLES, type LanguageCode, type RoleCode } from '@mosolo/shared';
 import type { FastifyRequest } from 'fastify';
 import { forbidden, unauthorized } from './errors.js';
@@ -223,11 +224,30 @@ export function registerMachineTokenPrefix(prefix: string): void {
   machineTokenPrefixes.add(prefix);
 }
 
+/** Route de collecte des métriques (Prometheus) : seule route qui accepte le jeton machine MOSOLO_METRICS_TOKEN. */
+export const METRICS_ROUTE = '/v1/plateforme/metrics';
+
+/**
+ * Jeton de collecte des métriques (audit du 12/12/2026) : sur la SEULE route des métriques, un jeton porteur égal à
+ * MOSOLO_METRICS_TOKEN (16 caractères au moins, comparaison à temps constant) n'est pas un jeton de session — la
+ * vérification JWT est sautée et la route contrôle elle-même le jeton. Toute autre route le traite normalement.
+ */
+export function isMetricsMachineToken(req: Pick<FastifyRequest, 'url' | 'method'>, bearer: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  if ((req.url.split('?')[0] ?? '') !== METRICS_ROUTE) return false;
+  const token = env.MOSOLO_METRICS_TOKEN?.trim();
+  if (!token || token.length < 16) return false;
+  const a = createHash('sha256').update(bearer, 'utf8').digest();
+  const b = createHash('sha256').update(token, 'utf8').digest();
+  return timingSafeEqual(a, b);
+}
+
 export function resolveDemoUser(req: FastifyRequest, directory: UserDirectory): User | undefined {
   const authz = req.headers.authorization;
   const verifier = bearerVerifiers.get(directory);
   const machine = typeof authz === 'string' ? /^Bearer\s+(\S+)$/i.exec(authz.trim())?.[1] : undefined;
   if (machine && [...machineTokenPrefixes].some((p) => machine.startsWith(p))) return undefined;
+  if (machine && isMetricsMachineToken(req, machine)) return undefined;
   // Sans fournisseur d'identité chargé, l'en-tête Authorization est ignoré (comportement historique).
   if (verifier && typeof authz === 'string' && authz.trim() !== '') {
     const m = /^Bearer\s+(\S+)$/i.exec(authz.trim());

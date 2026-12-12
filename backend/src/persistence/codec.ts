@@ -16,6 +16,12 @@ type Tagged =
 
 const TAG = '$t';
 
+/**
+ * Clés jamais recopiées dans un objet simple (audit du 12/12/2026) : une ligne altérée ne doit pas pouvoir remplacer
+ * un prototype (« pollution de prototype »). Aucun document métier n'utilise ces noms.
+ */
+const CLES_INTERDITES = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function encodeDoc(value: unknown): unknown {
   if (typeof value === 'bigint') return { $t: 'bigint', v: value.toString() } satisfies Tagged;
   if (value === undefined) return { $t: 'undef' } satisfies Tagged;
@@ -32,6 +38,7 @@ export function encodeDoc(value: unknown): unknown {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (v === undefined) continue; // propriété absente ≡ undefined (sémantique JSON)
+    if (CLES_INTERDITES.has(k)) continue;
     out[k] = encodeDoc(v);
   }
   return Object.prototype.hasOwnProperty.call(out, TAG) ? ({ $t: 'obj', v: out } satisfies Tagged) : out;
@@ -59,7 +66,10 @@ export function decodeDoc(value: unknown): unknown {
 
 function decodePlain(o: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(o)) out[k] = decodeDoc(v);
+  for (const [k, v] of Object.entries(o)) {
+    if (CLES_INTERDITES.has(k)) continue; // ligne altérée : jamais de remplacement de prototype
+    out[k] = decodeDoc(v);
+  }
   return out;
 }
 

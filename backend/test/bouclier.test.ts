@@ -72,8 +72,11 @@ describe('Bouclier — refus, blocage temporaire, alerte, incident, levée', () 
     expect(app.ctx.alerts.list().filter((a) => a.type === 'BOUCLIER_BLOCAGE')).toHaveLength(1);
     expect(supervision.incidents.all().some((i) => i.detection?.source === 'BOUCLIER')).toBe(true);
     const actions = app.ctx.audit.unsafeRawStorageForTamperTests().map((r) => r.action);
-    expect(actions.filter((a) => a === 'securite.bouclier.refus').length).toBe(BOUCLIER_PARAMETRES.seuilRefus);
+    // Journal agrégé (audit du 12/12/2026) : un seul événement « refus » par adresse et par fenêtre ; les
+    // BOUCLIER_PARAMETRES.seuilRefus refus restent comptés dans l'événement de blocage.
+    expect(actions.filter((a) => a === 'securite.bouclier.refus').length).toBe(1);
     expect(actions).toContain('securite.bouclier.blocage');
+    expect(app.ctx.audit.unsafeRawStorageForTamperTests().find((r) => r.action === 'securite.bouclier.blocage')?.details).toMatchObject({ refus: BOUCLIER_PARAMETRES.seuilRefus });
     // Aucune adresse en clair dans le journal ni dans la vue des blocages.
     expect(JSON.stringify(app.ctx.audit.unsafeRawStorageForTamperTests())).not.toContain('41.243.10.20');
     const vue = (await req('/v1/plateforme/bouclier', '10.0.0.1', {}, 'u-rssi')).json();
