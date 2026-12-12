@@ -33,6 +33,8 @@ export interface LegalInstrument {
   officialDocumentHash?: string;
   note?: string;
   demo?: boolean;
+  /** Sécurité (12/2026) : abrogation PROPOSÉE, effective seulement après approbation par une autre personne. */
+  pendingAbrogation?: { date: string; abrogatedBy: string; reason: string; proposedBy: string; proposedAt: string };
 }
 
 /** Entrée de l'historique d'une version de règle (ajout seul). */
@@ -101,6 +103,8 @@ export interface RuleAbrogation {
   reason: string;
   by: string;
   at: string;
+  /** Sécurité (12/2026) : seconde personne qui a approuvé l'abrogation proposée par `by`. */
+  approvedBy?: string;
 }
 
 /** Acte autorisant expressément une application rétroactive (sinon : publication bloquée). */
@@ -125,6 +129,8 @@ export interface RuleRecord extends RuleSheet {
   /** Suspensions antérieures levées. */
   pastSuspensions?: RuleSuspension[];
   abrogation?: RuleAbrogation;
+  /** Sécurité (12/2026) : abrogation PROPOSÉE, en attente de l'approbation d'une seconde personne (comme la suspension). */
+  pendingAbrogation?: RuleAbrogation;
   retroactivity?: RetroactivityAuthorization;
   /** Version qui a remplacé celle-ci (à l'activation de la nouvelle version). */
   supersededBy?: string;
@@ -150,6 +156,8 @@ definePolicy('rules:suspend', { R14: GRANTS.always, R16: GRANTS.always });
 definePolicy('rules:suspend.approve', { R15: GRANTS.always, R16: GRANTS.always });
 definePolicy('rules:abrogate', { R16: GRANTS.always });
 definePolicy('rules:instrument.abrogate', { R16: GRANTS.always });
+/** Sécurité (12/2026) : approbation d'une abrogation (règle ou instrument) par une seconde personne, comme la suspension. */
+definePolicy('rules:abrogate.approve', { R15: GRANTS.always, R16: GRANTS.always });
 definePolicy('rules:recalc.simulate', {
   R13: GRANTS.always, R14: GRANTS.always, R15: GRANTS.always, R16: GRANTS.always,
   R06: GRANTS.always, R07: GRANTS.always, R11: GRANTS.always, R22: GRANTS.always,
@@ -622,10 +630,27 @@ export class RuleService {
   /**
    * Abrogation datée par un instrument abrogatoire en vigueur : à compter de la date, la règle est ABROGEE et
    * ne produit plus aucune obligation. Les obligations déjà émises ne sont jamais supprimées.
+   * Sécurité (12/2026) : comme la suspension, l'abrogation est PROPOSÉE puis approuvée par une seconde personne
+   * distincte (`decideAbrogation`) ; aucune date (passée ou future) ne prend effet sur la seule décision du proposant.
    */
   abrogate(user: User, id: string, input: { date: string; instrumentId: string; reason: string }): RuleRecord {
     authorize(user, 'rules:abrogate');
     const rule = this.get(id);
+    this.checkAbrogation(rule, input);
+    if (rule.pendingAbrogation) throw conflict('ABROGATION_PENDING', `Une abrogation au ${rule.pendingAbrogation.date} attend déjà une approbation.`);
+    const pending: RuleAbrogation = { date: input.date, instrumentId: input.instrumentId, reason: input.reason, by: user.id, at: this.clock.now().toISOString() };
+    this.rules.update({
+      ...rule, pendingAbrogation: pending,
+      history: this.withHistory(rule, 'rule.abrogation.proposed', user.id, rule.status, `Abrogation proposée au ${input.date} par ${input.instrumentId} — ${input.reason}`),
+    });
+    const backdated = input.date < kinshasaDate(this.clock.now());
+    this.audit.append({ actor: { kind: 'user', id: user.id, roles: user.roles }, action: 'rule.abrogation.proposed', resourceType: 'rule', resourceId: id, details: { date: input.date, instrumentId: input.instrumentId, reason: input.reason, backdated } });
+    const notify = [...this.users.withRole('R16'), ...this.users.withRole('R15')].filter((u) => u.id !== user.id);
+    this.comms.publish('approval.requested', notify.map(userRecipient), { reference: rule.code }, { entity: rule.administeringEntity });
+    return this.get(id);
+  }
+
+  private checkAbrogation(rule: RuleRecord, input: { date: string; instrumentId: string }): void {
     if (!['APPROUVEE', 'PUBLIEE', 'ACTIVE', 'SUSPENDUE'].includes(rule.status)) {
       throw conflict('INVALID_RULE_STATE', `Règle au statut ${rule.status} : abrogation sans objet.`);
     }
@@ -638,27 +663,62 @@ export class RuleService {
     if (input.date < rule.effectiveFrom) {
       throw unprocessable('ABROGATION_BEFORE_EFFECT', `La date d'abrogation (${input.date}) précède la date d'effet de la règle (${rule.effectiveFrom}).`);
     }
-    const now = this.clock.now().toISOString();
+  }
+
+  /**
+   * Décision sur une abrogation proposée : par une personne DISTINCTE de l'auteur (quatre yeux). Approuvée : l'abrogation
+   * prend effet (immédiatement si la date est atteinte) ; rejetée : la proposition est close sans effet.
+   */
+  decideAbrogation(user: User, id: string, input: { approve: boolean; reason: string }): RuleRecord {
+    authorize(user, 'rules:abrogate.approve');
+    const rule = this.get(id);
+    const pending = rule.pendingAbrogation;
+    if (!pending) throw conflict('NO_PENDING_ABROGATION', `Aucune abrogation en attente pour ${rule.code} v${rule.version}.`);
+    const actor = { kind: 'user' as const, id: user.id, roles: user.roles };
+    try {
+      assertDistinctPerson(user.id, [pending.by], 'L’abrogation d’une règle exige deux personnes distinctes : l’auteur de la proposition ne peut pas l’approuver.');
+    } catch (e) {
+      this.audit.append({ actor, action: 'rule.abrogation.approval_refused', resourceType: 'rule', resourceId: id, outcome: 'DENIED', details: { reason: 'SEPARATION_OF_DUTIES' } });
+      throw e;
+    }
+    const { pendingAbrogation: _p, ...base } = rule;
+    if (!input.approve) {
+      this.rules.update({ ...base, history: this.withHistory(rule, 'rule.abrogation.rejected', user.id, rule.status, input.reason) });
+      this.audit.append({ actor, action: 'rule.abrogation.rejected', resourceType: 'rule', resourceId: id, details: { proposedBy: pending.by, date: pending.date, reason: input.reason } });
+      return this.get(id);
+    }
+    this.checkAbrogation(base, pending); // contrôles rejoués : l'instrument a pu changer
     const today = kinshasaDate(this.clock.now());
-    const immediate = input.date <= today;
-    const abrogation: RuleAbrogation = { date: input.date, instrumentId: input.instrumentId, reason: input.reason, by: user.id, at: now };
+    const immediate = pending.date <= today;
+    const abrogation: RuleAbrogation = { ...pending, approvedBy: user.id };
     const status: RuleStatus = immediate ? 'ABROGEE' : rule.status;
     this.rules.update({
-      ...rule, status, abrogation,
-      history: this.withHistory(rule, immediate ? 'rule.abrogated' : 'rule.abrogation.scheduled', user.id, status, `Abrogation au ${input.date} par ${input.instrumentId} — ${input.reason}`),
+      ...base, status, abrogation,
+      history: this.withHistory(rule, immediate ? 'rule.abrogated' : 'rule.abrogation.scheduled', user.id, status, `Abrogation au ${pending.date} par ${pending.instrumentId} — ${pending.reason} (proposée par ${pending.by})`),
     });
-    this.audit.append({ actor: { kind: 'user', id: user.id, roles: user.roles }, action: 'rule.abrogated', resourceType: 'rule', resourceId: id, details: { date: input.date, instrumentId: input.instrumentId, reason: input.reason, immediate } });
+    this.audit.append({ actor, action: 'rule.abrogated', resourceType: 'rule', resourceId: id, details: { date: pending.date, instrumentId: pending.instrumentId, reason: pending.reason, immediate, proposedBy: pending.by, approvedBy: user.id, motif: input.reason } });
     const notify = [...this.users.withRole('R13'), ...this.users.withRole('R06')];
-    this.comms.publish('rule.abrogated', notify.map(userRecipient), { reference: rule.code, date: input.date }, { entity: rule.administeringEntity });
+    this.comms.publish('rule.abrogated', notify.map(userRecipient), { reference: rule.code, date: pending.date }, { entity: rule.administeringEntity });
     return this.get(id);
   }
 
   /**
    * Abrogation d'un instrument du registre : il rejoint la liste noire (aucune nouvelle règle ne peut le citer
    * après la date). Les règles qui le citent sont signalées pour décision : aucune abrogation automatique.
+   * Sécurité (12/2026) : PROPOSÉE ici, effective après approbation par une seconde personne (`decideInstrumentAbrogation`).
    */
   abrogateInstrument(user: User, id: string, input: { date: string; abrogatedBy: string; reason: string }): { instrument: LegalInstrument; rulesToReview: { id: string; code: string; version: number; status: RuleStatus }[] } {
     authorize(user, 'rules:instrument.abrogate');
+    const inst = this.checkInstrumentAbrogation(id, input);
+    if (inst.pendingAbrogation) throw conflict('ABROGATION_PENDING', `Une abrogation de ${id} attend déjà une approbation.`);
+    const updated = this.instruments.update({ ...inst, pendingAbrogation: { ...input, proposedBy: user.id, proposedAt: this.clock.now().toISOString() } });
+    this.audit.append({ actor: { kind: 'user', id: user.id, roles: user.roles }, action: 'legal_instrument.abrogation.proposed', resourceType: 'legal_instrument', resourceId: id, details: { date: input.date, abrogatedBy: input.abrogatedBy, reason: input.reason } });
+    const notify = [...this.users.withRole('R16'), ...this.users.withRole('R15')].filter((u) => u.id !== user.id);
+    this.comms.publish('approval.requested', notify.map(userRecipient), { reference: id }, { entity: 'MINFIN' });
+    return { instrument: updated, rulesToReview: this.rulesCiting(id) };
+  }
+
+  private checkInstrumentAbrogation(id: string, input: { abrogatedBy: string }): LegalInstrument {
     const inst = this.instruments.get(id);
     if (!inst) throw notFound('LEGAL_INSTRUMENT_NOT_FOUND', `Instrument inconnu : ${id}`);
     if (inst.status === 'ABROGE') throw conflict('INSTRUMENT_ALREADY_ABROGATED', `Instrument déjà abrogé le ${inst.abrogatedOn ?? '?'}.`);
@@ -666,11 +726,34 @@ export class RuleService {
     if (!by || !IN_FORCE.includes(by.status)) {
       throw unprocessable('INSTRUMENT_NOT_IN_FORCE', `L'instrument abrogatoire ${input.abrogatedBy} doit figurer au registre et être en vigueur.`, { instrumentId: input.abrogatedBy });
     }
-    const updated = this.instruments.update({ ...inst, status: 'ABROGE', abrogatedOn: input.date, abrogatedBy: input.abrogatedBy, note: input.reason });
-    this.audit.append({ actor: { kind: 'user', id: user.id, roles: user.roles }, action: 'legal_instrument.abrogated', resourceType: 'legal_instrument', resourceId: id, details: { date: input.date, abrogatedBy: input.abrogatedBy, reason: input.reason } });
-    const rulesToReview = this.list()
+    return inst;
+  }
+
+  private rulesCiting(id: string) {
+    return this.list()
       .filter((r) => r.legalInstrumentIds.includes(id) && ['APPROUVEE', 'PUBLIEE', 'ACTIVE', 'SUSPENDUE'].includes(r.status))
       .map((r) => ({ id: r.id, code: r.code, version: r.version, status: r.status }));
+  }
+
+  /** Décision sur l'abrogation proposée d'un instrument : seconde personne distincte du proposant. */
+  decideInstrumentAbrogation(user: User, id: string, input: { approve: boolean; reason: string }): { instrument: LegalInstrument; rulesToReview: { id: string; code: string; version: number; status: RuleStatus }[] } {
+    authorize(user, 'rules:abrogate.approve');
+    const inst = this.instruments.get(id);
+    if (!inst) throw notFound('LEGAL_INSTRUMENT_NOT_FOUND', `Instrument inconnu : ${id}`);
+    const pending = inst.pendingAbrogation;
+    if (!pending) throw conflict('NO_PENDING_ABROGATION', `Aucune abrogation en attente pour ${id}.`);
+    assertDistinctPerson(user.id, [pending.proposedBy], 'L’abrogation d’un instrument exige deux personnes distinctes : l’auteur de la proposition ne peut pas l’approuver.');
+    const { pendingAbrogation: _p, ...base } = inst;
+    const actor = { kind: 'user' as const, id: user.id, roles: user.roles };
+    if (!input.approve) {
+      const kept = this.instruments.update(base);
+      this.audit.append({ actor, action: 'legal_instrument.abrogation.rejected', resourceType: 'legal_instrument', resourceId: id, details: { proposedBy: pending.proposedBy, reason: input.reason } });
+      return { instrument: kept, rulesToReview: [] };
+    }
+    this.checkInstrumentAbrogation(id, pending);
+    const updated = this.instruments.update({ ...base, status: 'ABROGE', abrogatedOn: pending.date, abrogatedBy: pending.abrogatedBy, note: pending.reason });
+    this.audit.append({ actor, action: 'legal_instrument.abrogated', resourceType: 'legal_instrument', resourceId: id, details: { date: pending.date, abrogatedBy: pending.abrogatedBy, reason: pending.reason, proposedBy: pending.proposedBy, approvedBy: user.id } });
+    const rulesToReview = this.rulesCiting(id);
     if (rulesToReview.length) {
       this.comms.publish('rule.conflict.detected', this.users.withRole('R16').map(userRecipient), { reference: id }, { entity: 'MINFIN' });
     }

@@ -18,6 +18,10 @@ export function registerAviaAutoRoutes(app: FastifyInstance, auto: AviaAutoServi
   });
   app.get('/v1/verticales/avia/auto/executions', async (req) => ({ items: auto.list(requireUser(req)) }));
   app.get<{ Params: { id: string } }>('/v1/verticales/avia/auto/executions/:id', async (req) => auto.read(requireUser(req), req.params.id));
+  app.post<{ Params: { id: string } }>('/v1/verticales/avia/auto/executions/:id/compensation/decision', async (req) => {
+    const body = parse(z.object({ approve: z.boolean(), motif: z.string().trim().min(10).max(1000) }).strict(), req.body);
+    return auto.validateCompensation(requireUser(req), req.params.id, body);
+  });
   app.post<{ Params: { id: string } }>('/v1/verticales/avia/auto/executions/:id/observations', async (req, reply) => {
     const body = parse(z.object({ text: z.string().trim().min(10).max(3000), documents: z.array(sha256).max(20) }).strict(), req.body);
     return reply.code(201).send(auto.observe(requireUser(req), req.params.id, body));

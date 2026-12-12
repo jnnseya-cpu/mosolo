@@ -18,7 +18,7 @@ import type { User } from '../../core/auth.js';
 import { kinshasaDate } from '../../core/clock.js';
 import { dec, decToString } from '../../core/decimal.js';
 import { badRequest, conflict, notFound, unprocessable } from '../../core/errors.js';
-import { authorize } from '../../core/policy.js';
+import { assertDistinctPerson, authorize } from '../../core/policy.js';
 import { IdGenerator, InMemoryAppendOnlyRepository, InMemoryRepository } from '../../core/repository.js';
 import { enginePrincipal, paymentState } from '../parking/support.js';
 import type { FichesService } from './fiches.js';
@@ -159,6 +159,8 @@ export class PlastiqueService {
     if (!d) throw notFound('PLASTIC_DECLARATION_NOT_FOUND', `Déclaration inconnue : ${id}`);
     if (d.status === 'LIQUIDEE') throw conflict('ALREADY_LIQUIDATED', 'Déclaration déjà liquidée : aucune double facturation.');
     if (d.declaredBy === user.id) throw unprocessable('SEPARATION_OF_DUTIES', 'Le déclarant ne liquide pas sa propre déclaration.');
+    // Sécurité (12/2026) : même règle par PERSONNE (un autre compte du déclarant est refusé aussi).
+    assertDistinctPerson(user.id, [d.declaredBy], 'Le déclarant ne liquide pas sa propre déclaration.');
     const req = this.ctx.rules.requiredInputs(rule);
     const inputs = Object.fromEntries(req.map((k) => [k, d.lines[k as Cat] ?? '0']));
     const res = this.ctx.assessment.calculate(enginePrincipal('svc-plastique', 'Liquidation contribution plastique', rule.administeringEntity), { ruleId: rule.id, taxpayerId: d.taxpayerId, objectId: d.objectId, inputs, simulate: false });

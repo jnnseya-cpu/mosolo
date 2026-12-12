@@ -505,13 +505,15 @@ describe('Contrôle hors ligne — historique des paquets et même verdict qu’
     const r = await sendBatch(s, 'LOT-RES-1', [
       { opId: 'dyn', token: qr.token, controlledAt: '2026-09-26T09:20:05.000Z', place: {}, offlineResult: 'VALIDE' },
       { opId: 'capture', token: qr.token, controlledAt: '2026-09-26T09:25:00.000Z', place: {}, offlineResult: 'VALIDE' },
-      { opId: 'code', token: c.shortCode, controlledAt: '2026-09-26T09:30:00.000Z', place: {}, offlineResult: 'VALIDE' },
-      { opId: 'url', token: `https://mosolo.example/preuve/${c.shortCode}`, controlledAt: '2026-09-26T09:31:00.000Z', place: {}, offlineResult: 'VALIDE' },
+      { opId: 'code', token: c.shortCode, observedPlate: 'KN 42 ZZ', controlledAt: '2026-09-26T09:30:00.000Z', place: {}, offlineResult: 'VALIDE' },
+      { opId: 'url', token: `https://mosolo.example/preuve/${c.shortCode}`, observedPlate: 'KN 42 ZZ', controlledAt: '2026-09-26T09:31:00.000Z', place: {}, offlineResult: 'VALIDE' },
       { opId: 'autre', token: c.staticToken, module: '81', controlledAt: '2026-09-26T09:32:00.000Z', place: {}, offlineResult: 'VALIDE' },
       { opId: 'plaque-autre', plate: 'KN 42 ZZ', module: '81', controlledAt: '2026-09-26T09:33:00.000Z', place: {}, offlineResult: 'VALIDE' },
       { opId: 'plaque', plate: 'KN 42 ZZ', module: '99', controlledAt: '2026-09-26T09:34:00.000Z', place: {}, offlineResult: 'VALIDE' },
     ]);
-    expect(r.dyn).toMatchObject({ reconfirmed: 'VALIDE', divergent: false });
+    // Sécurité (12/2026) : un QR animé synchronisé hors ligne n'est jamais VALIDE (heure déclarée par le terminal) : à revoir.
+    expect(r.dyn).toMatchObject({ reconfirmed: 'INVALIDE', divergent: true });
+    expect((r.dyn as { aRevoir?: string }).aRevoir).toMatch(/QR animé/);
     expect(r.capture).toMatchObject({ reconfirmed: 'INVALIDE', divergent: true });
     expect(r.code!.reconfirmed).toBe('VALIDE');
     expect(r.url!.reconfirmed).toBe('VALIDE');

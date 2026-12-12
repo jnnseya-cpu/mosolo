@@ -66,7 +66,9 @@ describe('Jours métier à Kinshasa (UTC+1) — frontière de 23 h 30 UTC', () =
     const { env, obligation } = await liquidateAt(LATE_UTC);
     const seeded = env.app.ctx.assessment.byTaxpayer(DEMO.taxpayerId).find((o) => o.id !== obligation.id && o.ruleId === obligation.ruleId)!;
     expect(kinshasaDay(seeded.createdAt)).toBe('2026-09-26');
-    const res = await env.req('POST', `/v1/legal-rules/${obligation.ruleId}/abrogate`, 'u-autorite-publication', { date: '2026-09-27', instrumentId: 'demo-instrument-001', reason: 'Abrogation fictive pour le test' });
+    expect((await env.req('POST', `/v1/legal-rules/${obligation.ruleId}/abrogate`, 'u-autorite-publication', { date: '2026-09-27', instrumentId: 'demo-instrument-001', reason: 'Abrogation fictive pour le test' })).statusCode).toBe(202);
+    // Sécurité (12/2026) : abrogation proposée puis approuvée par une seconde personne.
+    const res = await env.req('POST', `/v1/legal-rules/${obligation.ruleId}/abrogation/decide`, 'u-validateur-financier', { approve: true, reason: 'Abrogation approuvée (test)' });
     expect(res.statusCode).toBe(200);
     const review = res.json().obligationsToReview as { id: string; issuedOn: string }[];
     expect(review).toEqual([expect.objectContaining({ id: obligation.id, issuedOn: '2026-09-27' })]);

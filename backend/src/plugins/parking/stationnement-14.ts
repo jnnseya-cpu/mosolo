@@ -23,7 +23,7 @@ import { validityView } from '../../core/validity.js';
 import { kinshasaDate } from '../../core/clock.js';
 import { taxpayerRecipient } from '../../modules/identity/recipients.js';
 import { CALLBACK_WINDOW_MS } from '../../modules/payments/service.js';
-import { isValidNonce, NonceStore, verifyCallbackSignature } from '../../modules/payments/callback-signing.js';
+import { isValidNonce, NonceStore, PARKING_GATEWAY_DOMAIN, verifyCallbackSignature } from '../../modules/payments/callback-signing.js';
 import { statusAt } from '../titres/validity.js';
 import { activeRule, paymentState } from './support.js';
 import type { ParkingService } from './service.js';
@@ -195,13 +195,15 @@ export class ParkingComplements {
     return createHash('sha256').update(`mosolo-parking-canal:${msisdn}`).digest('hex').slice(0, 32);
   }
 
-  /** Passerelle de l'opérateur : message signé (schéma v2 des rappels : horodatage + nonce + corps, fenêtre ±5 min). */
+  /** Passerelle de l'opérateur : message signé (schéma v2 des rappels : horodatage + nonce + corps, fenêtre ±5 min ; domaine « mosolo-parking-v1 »). */
   gateway(operator: string, headers: { signature?: string; nonce?: string; timestamp?: string }, rawBody: string) {
-    const secret = this.ctx.secrets.providerSecrets[operator];
-    if (!secret) throw notFound('UNKNOWN_OPERATOR', `Passerelle non habilitée : ${operator} (${PARKING_TEXT_ACCESS.status}).`);
+    const secrets = this.ctx.secrets.providerSecrets;
+    const secret = Object.hasOwn(secrets, operator) ? secrets[operator] : undefined; // jamais une propriété héritée
+    if (typeof secret !== 'string' || !secret) throw notFound('UNKNOWN_OPERATOR', `Passerelle non habilitée : ${operator} (${PARKING_TEXT_ACCESS.status}).`);
     const { signature, nonce, timestamp } = headers;
     if (!signature || !nonce || !timestamp || !isValidNonce(nonce)) throw unauthorized('GATEWAY_HEADERS_MISSING', 'En-têtes x-signature, x-nonce et x-timestamp valides obligatoires.');
-    if (!verifyCallbackSignature([{ kid: 'default', secret }], signature, timestamp, nonce, rawBody)) throw unauthorized('INVALID_SIGNATURE', 'Signature de la passerelle invalide.');
+    // Sécurité (12/2026) : domaine de signature propre à la passerelle (jamais celui des rappels de paiement).
+    if (!verifyCallbackSignature([{ kid: 'default', secret }], signature, timestamp, nonce, rawBody, PARKING_GATEWAY_DOMAIN)) throw unauthorized('INVALID_SIGNATURE', 'Signature de la passerelle invalide.');
     const ts = Date.parse(timestamp);
     const now = this.now().getTime();
     if (Number.isNaN(ts) || Math.abs(now - ts) > CALLBACK_WINDOW_MS) throw unauthorized('TIMESTAMP_OUT_OF_WINDOW', 'Horodatage hors de la fenêtre de ±5 minutes.');

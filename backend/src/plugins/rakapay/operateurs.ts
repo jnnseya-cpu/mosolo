@@ -111,7 +111,18 @@ export interface PrivateSale {
   validUntil: string;
   circuit: 'PRIVE';
   settlement: 'REGLEMENT_DIRECT_OPERATEUR';
+  /**
+   * Sécurité (12/2026) : le canal n'est plus pris sur la seule parole de l'agent. Avec la référence de transaction du
+   * prestataire (format contrôlé, unique), la vente est CONFIRMEE ; sans elle, EN_ATTENTE_CONFIRMATION et aucune
+   * commission n'est créditée tant que l'exploitant (personne distincte de l'agent) n'a pas joint la référence.
+   */
+  confirmation?: 'CONFIRMEE' | 'EN_ATTENTE_CONFIRMATION';
+  providerTxnRef?: string;
 }
+/** Confirmation ultérieure d'une vente privée (référence du prestataire jointe par l'exploitant) — ajout seul. */
+export interface PrivateSaleConfirmation { id: string; saleId: string; operatorId: string; providerTxnRef: string; by: string; at: string }
+/** Référence de transaction du prestataire (monnaie mobile, carte, QR) : format contrôlé — par défaut, à confirmer. */
+export const PROVIDER_TXN_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{5,63}$/;
 export interface PrivateSaleCancellation { id: string; saleId: string; operatorId: string; by: string; at: string; motif: string }
 export interface ProductSale { id: string; issuanceId: string; productId: string; operatorId: string; at: string }
 
@@ -137,6 +148,7 @@ export class OperateursRakaPay {
   /** Journal séparé des ventes privées (AC-TKT-01) et de leurs annulations (ajout seul). */
   readonly privateSales = new InMemoryAppendOnlyRepository<PrivateSale>();
   readonly privateCancellations = new InMemoryAppendOnlyRepository<PrivateSaleCancellation>();
+  readonly privateConfirmations = new InMemoryAppendOnlyRepository<PrivateSaleConfirmation>();
   /** Ventes publiques par produit (rattachement opérateur des commandes du moteur de titres). */
   readonly productSales = new InMemoryAppendOnlyRepository<ProductSale>();
   readonly reviews = new InMemoryRepository<SalesReview>();
@@ -302,7 +314,17 @@ export class OperateursRakaPay {
 
   // ------------------------------------------------------------------ circuit privé (AC-TKT-01)
 
-  recordPrivateSale(user: User, input: { offerId: string; channel: string }): PrivateSale & { commission?: { pct: string; amount: MoneyJSON } | null } {
+  /** Référence prestataire : format contrôlé et jamais réutilisée (vente directe ou confirmation ultérieure). */
+  private checkProviderRef(ref: string): string {
+    const r = ref.trim();
+    if (!PROVIDER_TXN_REF_RE.test(r)) throw unprocessable('PROVIDER_REF_INVALID', 'Référence de transaction du prestataire invalide (6 à 64 caractères alphanumériques).');
+    if (this.privateSales.findOne((s) => s.providerTxnRef === r) || this.privateConfirmations.findOne((c) => c.providerTxnRef === r)) {
+      throw conflict('PROVIDER_REF_ALREADY_USED', 'Cette référence de transaction du prestataire a déjà servi pour une autre vente.');
+    }
+    return r;
+  }
+
+  recordPrivateSale(user: User, input: { offerId: string; channel: string; providerTxnRef?: string | undefined }): PrivateSale & { commission?: { pct: string; amount: MoneyJSON } | null } {
     const offer = this.offers.get(input.offerId);
     if (!offer || offer.status !== 'APPROUVEE') throw notFound('OFFER_NOT_FOUND', 'Offre inconnue ou non approuvée.');
     if (offer.publicRevenue) throw unprocessable('PUBLIC_REVENUE_OFFER', 'Recette publique : la vente passe par le circuit commun (référence de paiement → compte public).');
@@ -313,17 +335,39 @@ export class OperateursRakaPay {
     if (!(PRIVATE_CHANNELS as readonly string[]).includes(input.channel)) throw unprocessable('CASH_NOT_ALLOWED', 'Aucune vente en espèces par un agent (§ 11D.4) : paiement numérique uniquement.');
     // Module 76 : blocage préventif décidé par la supervision (décision motivée).
     this.rk.billetterie.assertNotBlocked(op.id, user.id);
+    const ref = input.providerTxnRef?.trim() ? this.checkProviderRef(input.providerTxnRef) : undefined;
     const at = this.now();
     const ms = offer.duration.unit === 'HEURE' ? offer.duration.value * 3_600_000 : offer.duration.value * 86_400_000;
     const id = this.ids.next('VPR');
     const sale = this.privateSales.append({
       id, code: `PRV-${id.slice(4)}`, offerId: offer.id, operatorId: op.id, agentId: user.id, channel: input.channel as PrivateChannel, amount: offer.price!, commune: offer.place.commune,
       soldAt: at.toISOString(), validUntil: new Date(at.getTime() + ms).toISOString(), circuit: 'PRIVE', settlement: 'REGLEMENT_DIRECT_OPERATEUR',
+      confirmation: ref ? 'CONFIRMEE' : 'EN_ATTENTE_CONFIRMATION', ...(ref ? { providerTxnRef: ref } : {}),
     });
     this.ctx.audit.append({ actor: actorOf(user), action: 'rakapay.private_sale.recorded', resourceType: 'rakapay_private_sale', resourceId: sale.id, details: { operatorId: op.id, offerId: offer.id, amount: sale.amount, circuit: 'PRIVE' } });
-    // Module 76 : commission de l'agent calculée instantanément selon la grille contractuelle de l'opérateur.
-    const c = this.rk.billetterie.onSale(sale);
+    // Module 76 : commission de l'agent calculée selon la grille contractuelle de l'opérateur — sécurité (12/2026) :
+    // seulement une fois la vente confirmée par la référence du prestataire.
+    const c = ref ? this.rk.billetterie.onSale(sale) : null;
     return { ...sale, commission: c ? { pct: c.pct, amount: c.amount } : null };
+  }
+
+  /**
+   * Confirmation d'une vente EN_ATTENTE_CONFIRMATION : l'exploitant (personne distincte de l'agent vendeur) joint la
+   * référence de transaction du prestataire ; la commission est alors calculée (une seule fois).
+   */
+  confirmPrivateSale(user: User, saleId: string, input: { providerTxnRef: string }) {
+    const sale = this.privateSales.get(saleId);
+    if (!sale) throw notFound('SALE_NOT_FOUND', `Vente inconnue : ${saleId}`);
+    const op = this.rk.operator(sale.operatorId);
+    if (!this.isAdmin(user, op)) throw forbidden('NOT_OPERATOR_ADMIN', 'Seul l’exploitant joint la confirmation du prestataire.');
+    assertDistinctPerson(user.id, [sale.agentId], 'L’agent vendeur ne confirme pas sa propre vente.');
+    if (sale.confirmation !== 'EN_ATTENTE_CONFIRMATION' || this.privateConfirmations.findOne((c) => c.saleId === saleId)) throw conflict('SALE_ALREADY_CONFIRMED', 'Vente déjà confirmée.');
+    if (this.privateCancellations.findOne((c) => c.saleId === saleId)) throw conflict('SALE_CANCELLED', 'Vente annulée : aucune confirmation.');
+    const ref = this.checkProviderRef(input.providerTxnRef);
+    const conf = this.privateConfirmations.append({ id: this.ids.next('CFP'), saleId, operatorId: op.id, providerTxnRef: ref, by: user.id, at: this.now().toISOString() });
+    this.ctx.audit.append({ actor: actorOf(user), action: 'rakapay.private_sale.confirmed', resourceType: 'rakapay_private_sale', resourceId: saleId, details: { providerTxnRef: ref } });
+    const c = this.rk.billetterie.onSale(sale);
+    return { ...sale, confirmation: 'CONFIRMEE' as const, providerTxnRef: ref, confirmedBy: conf.by, commission: c ? { pct: c.pct, amount: c.amount } : null };
   }
 
   cancelPrivateSale(user: User, saleId: string, motif: string): PrivateSaleCancellation {
@@ -476,7 +520,7 @@ export class OperateursRakaPay {
     const r = this.reviews.get(id);
     if (!r) throw notFound('REVIEW_NOT_FOUND', `Revue inconnue : ${id}`);
     if (r.status !== 'A_EXAMINER') throw conflict('REVIEW_CLOSED', 'Revue déjà examinée.');
-    if (user.id === r.agentId) throw forbidden('SEPARATION_OF_DUTIES', 'Une personne ne peut pas examiner ses propres ventes.');
+    assertDistinctPerson(user.id, [r.agentId], 'Une personne ne peut pas examiner ses propres ventes.');
     const saved = this.reviews.update({ ...r, status: input.outcome === 'CLASSER' ? 'CLASSEE' : 'TRANSMISE_INTEGRITE', decision: { by: user.id, at: this.now().toISOString(), ...input } });
     this.ctx.audit.append({ actor: actorOf(user), action: input.outcome === 'CLASSER' ? 'rakapay.sales_review.closed' : 'rakapay.sales_review.transmitted', resourceType: 'rakapay_sales_review', resourceId: id, details: { motif: input.motif, agentId: r.agentId } });
     return saved;

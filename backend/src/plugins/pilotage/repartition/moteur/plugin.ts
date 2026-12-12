@@ -17,6 +17,7 @@ import { FLOW_CODES } from '../model.js';
 import { ETATS_DROIT, METHODES, MODES_COUTS, MODES_POOL, MODES_REGLEMENT, POSTES_COUTS, TYPES_AGENT, LECTURES_POOL, type PosteCout } from './model.js';
 import { ENTITE_GROUPE_NSEYA, MoteurRepartitionService, type Filtre } from './service.js';
 import { TableauxMoteur } from './tableaux.js';
+import { neutraliserCelluleCsv } from '../../exports.js';
 
 const { always } = GRANTS;
 // Décision du 29/09/2026 : seuls R01, R02, R03, R05 (et R38 par sa liste de lecture) voient les gains des autres.
@@ -205,7 +206,8 @@ export const moteurRepartitionPlugin = definePlugin<MoteurRepartitionService>({
       svc.ctx.audit.append({ actor: { kind: 'user', id: user.id, roles: user.roles }, action: 'moteur.export.financier', resourceType: 'moteur_repartition', resourceId: user.id, details: { beneficiaire: x.beneficiaire ?? 'TOTAL', lignes: data.items.length } });
       const head = ['transaction', 'date', 'module', 'entite', 'methode', 'version', 'mode', 'beneficiaire', 'pct', 'montant', 'devise', 'etat'];
       const rows = data.items.map((i) => [('transaction' in i ? i.transaction : i.allocationId) as string, i.date, i.module ?? '', i.entity, i.methode, i.versionId, i.mode, i.beneficiaire, i.pct, i.montant.amount, i.montant.currency, i.etat]);
-      const csv = [head, ...rows].map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(';')).join('\n');
+      // Sécurité (12/2026) : cellules neutralisées contre l'injection de formules (même règle que toCsv).
+      const csv = [head, ...rows].map((r) => r.map((c) => `"${neutraliserCelluleCsv(String(c)).replace(/"/g, '""')}"`).join(';')).join('\n');
       return reply.header('content-type', 'text/csv; charset=utf-8').header('content-disposition', 'attachment; filename="moteur-repartition.csv"').send(csv);
     });
 

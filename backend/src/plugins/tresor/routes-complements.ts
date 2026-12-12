@@ -21,6 +21,8 @@ const matchSchema = z.object({ exceptionId: z.string().min(3).max(60), paymentRe
 const detailSchema = z.object({
   details: z.array(z.object({ paymentReference: z.string().min(1).max(100), amount: moneySchema }).strict()).min(1).max(5000),
   detailFileSha256: sha256,
+  /** Prestataire émetteur du crédit groupé, quand il est connu (chaque ordre détaillé doit en provenir). */
+  provider: z.string().trim().min(2).max(60).optional(),
 }).strict();
 const contractSchema = z.object({
   reference: z.string().trim().min(3).max(100), sha256, signedOn: isoDateString,

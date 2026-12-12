@@ -13,7 +13,7 @@ import { ACTIONS_FICHE, ACTIONS_ORDRE, ACTIONS_PREPARATION, ACTES_A_PRODUIRE, CA
 import { registerPostesPolicies } from './policy.js';
 import { seedPostes } from './seed.js';
 import { PostesService } from './service.js';
-import { Vues } from './vues.js';
+import { echapperHtml as h, Vues } from './vues.js';
 
 export class PostesModule extends PostesService {
   readonly vues: Vues = new Vues(this);
@@ -145,7 +145,8 @@ export const postesPlugin = definePlugin<PostesModule>({
       const n = v.note(u, req.params.id);
       const c = n.contenu as ReturnType<Vues['contenuNote']>;
       svc.audit(u, 'postes.note.exportee', 'note_hebdomadaire', n.id, { sha256: n.sha256 });
-      const extra = `<p>Semaine ${c.semaine.code} (du ${c.semaine.lundi} au ${c.semaine.dimanche}) · arrêtée au ${c.arreteAu} · produite le ${n.produiteLe} · version ${n.version}</p><p>Empreinte SHA-256 : <code>${n.sha256}</code></p><h2>Décisions et effets</h2><ul>${c.decisions.map((d) => `<li>${d.date} — ${d.geste} — ${d.objet} : ${d.effet}</li>`).join('') || '<li>Aucune décision cette semaine.</li>'}</ul><h2>Communes</h2><p>${c.communes.base}</p><p>En avance : ${c.communes.enAvance.map((x) => x.commune).join(', ') || '—'} · En retard : ${c.communes.enRetard.map((x) => x.commune).join(', ') || '—'}</p><h2>Alertes ouvertes</h2><ul>${c.alertes.map((a) => `<li>${a.cause} (${a.ageJours} j)</li>`).join('') || '<li>Aucune.</li>'}</ul><h2>Décisions attendues dans les sept jours</h2><ul>${c.echeances7j.map((e) => `<li>${e.echeance} — ${e.objet}</li>`).join('') || '<li>Aucune.</li>'}</ul><h2>Sources</h2><p>${c.sources.join(' · ')}</p>`;
+      // Sécurité (12/2026) : TOUTE valeur interpolée est échappée (objets, effets, causes saisis par des personnes).
+      const extra = `<p>Semaine ${h(c.semaine.code)} (du ${h(c.semaine.lundi)} au ${h(c.semaine.dimanche)}) · arrêtée au ${h(c.arreteAu)} · produite le ${h(n.produiteLe)} · version ${h(n.version)}</p><p>Empreinte SHA-256 : <code>${h(n.sha256)}</code></p><h2>Décisions et effets</h2><ul>${c.decisions.map((d) => `<li>${h(d.date)} — ${h(d.geste)} — ${h(d.objet)} : ${h(d.effet)}</li>`).join('') || '<li>Aucune décision cette semaine.</li>'}</ul><h2>Communes</h2><p>${h(c.communes.base)}</p><p>En avance : ${h(c.communes.enAvance.map((x) => x.commune).join(', ') || '—')} · En retard : ${h(c.communes.enRetard.map((x) => x.commune).join(', ') || '—')}</p><h2>Alertes ouvertes</h2><ul>${c.alertes.map((a) => `<li>${h(a.cause)} (${h(a.ageJours)} j)</li>`).join('') || '<li>Aucune.</li>'}</ul><h2>Décisions attendues dans les sept jours</h2><ul>${c.echeances7j.map((e) => `<li>${h(e.echeance)} — ${h(e.objet)}</li>`).join('') || '<li>Aucune.</li>'}</ul><h2>Sources</h2><p>${c.sources.map((x) => h(x)).join(' · ')}</p>`;
       return reply.type('text/html; charset=utf-8').header('x-mosolo-empreinte', n.sha256).send(v.exportHtml(`${c.titre} — ${c.autorite}`, c.recettes as never, extra));
     });
     // Notifications (§ 27.11)

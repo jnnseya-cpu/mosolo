@@ -99,6 +99,11 @@ export const repartitionPlugin = definePlugin<RepartitionService>({
       const body = parse(conventionSchema, req.body) as Omit<SettlementConvention, 'recordedBy' | 'recordedAt'>;
       return svc.recordConvention(requireUser(req), req.params.id, body);
     });
+    app.post<{ Params: { id: string } }>('/v1/pilotage/repartition/cles/:id/convention/decision', async (req) => {
+      const user = requireUser(req);
+      requireAcr(user, ACR.MFA); // acte sensible : comptes bénéficiaires d'une exécution automatique
+      return svc.decideConvention(user, req.params.id, parse(decisionSchema, req.body));
+    });
     app.get('/v1/pilotage/repartition/automatisation', async (req) => {
       svc.view(requireUser(req));
       return svc.automation();

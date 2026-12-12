@@ -263,6 +263,11 @@ export interface VerificationEvent {
   consumedUse: boolean;
   alreadyUsed?: { at: string; place: UsePlace };
   constatId?: string;
+  /**
+   * Sécurité (12/2026) : contrôle hors ligne non confirmable par le serveur (QR animé vérifié à l'heure déclarée par le
+   * terminal, plaque non lue, commune hors du territoire de l'agent) : jamais VALIDE, à revoir par une personne.
+   */
+  aRevoir?: { motif: string; provenance: 'HORS_LIGNE' };
   recordedAt: string;
 }
 

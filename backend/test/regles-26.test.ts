@@ -34,7 +34,9 @@ describe('Module 26 — veille et indicateurs du registre des règles', () => {
     const env = await setup();
     const a = await publishCertifiedRule(env, { code: 'TEST-VEILLE-ABRO', taxableEvent: 'Fait générateur cité (test)' });
     expect(a.responses[3]!.statusCode).toBe(200);
-    const ab = await env.req('POST', '/v1/legal-instruments/demo-instrument-001/abrogate', 'u-autorite-publication', { date: '2026-09-20', abrogatedBy: 'ol-18-004', reason: 'Abrogation de test (démonstration)' });
+    expect((await env.req('POST', '/v1/legal-instruments/demo-instrument-001/abrogate', 'u-autorite-publication', { date: '2026-09-20', abrogatedBy: 'ol-18-004', reason: 'Abrogation de test (démonstration)' })).statusCode).toBe(202);
+    // Sécurité (12/2026) : abrogation proposée puis approuvée par une seconde personne.
+    const ab = await env.req('POST', '/v1/legal-instruments/demo-instrument-001/abrogation/decide', 'u-validateur-financier', { approve: true, reason: 'Abrogation approuvée (test)' });
     expect(ab.statusCode).toBe(200);
     const conflicts = (await env.req('GET', '/v1/legal-rules/veille', 'u-juriste-redacteur')).json().conflicts;
     expect(conflicts.some((c: { kind: string; detail: string }) => c.kind === 'TEXTE_ABROGE' && c.detail.includes('TEST-VEILLE-ABRO'))).toBe(true);

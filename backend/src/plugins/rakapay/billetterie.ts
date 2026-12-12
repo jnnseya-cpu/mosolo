@@ -221,7 +221,7 @@ export class BilletterieRakaPay {
   block(user: User, operatorId: string, agentId: string, input: { motif: string; reviewId?: string }): AgentBlock {
     const op = this.rk.operator(operatorId);
     authorize(user, 'rakapay:agent.block', { entity: op.entity });
-    if (user.id === agentId) throw forbidden('SEPARATION_OF_DUTIES', 'Une personne ne décide pas de son propre blocage.');
+    assertDistinctPerson(user.id, [agentId], 'Une personne ne décide pas de son propre blocage.');
     const a = this.rk.operateurs.agentOf(agentId);
     if (!a || a.operatorId !== op.id) throw notFound('AGENT_NOT_ATTACHED', 'Agent non rattaché à cet opérateur.');
     if (input.motif.trim().length < 15) throw badRequest('MOTIF_REQUIRED', 'Décision motivée : 15 caractères au moins.');

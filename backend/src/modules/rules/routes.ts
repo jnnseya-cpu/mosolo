@@ -181,16 +181,26 @@ export function registerRuleRoutes(app: FastifyInstance, ctx: AppContext): void 
     return ctx.rules.decideSuspensionChange(user, req.params.id, parse(suspensionDecisionSchema, req.body));
   });
 
-  app.post<{ Params: { id: string } }>('/v1/legal-rules/:id/abrogate', async (req) => {
+  // Sécurité (12/2026) : l'abrogation est PROPOSÉE (202), puis approuvée par une seconde personne distincte.
+  app.post<{ Params: { id: string } }>('/v1/legal-rules/:id/abrogate', async (req, reply) => {
     const user = requireUser(req);
     authorize(user, 'rules:abrogate');
     const input = parse(abrogateSchema, req.body);
     const rule = ctx.rules.abrogate(user, req.params.id, input);
+    return reply.code(202).send({ rule, obligationsToReview: [], pending: true });
+  });
+
+  app.post<{ Params: { id: string } }>('/v1/legal-rules/:id/abrogation/decide', async (req) => {
+    const user = requireUser(req);
+    authorize(user, 'rules:abrogate.approve');
+    requireAcr(user, ACR.MFA); // acte sensible : fin de la production d'obligations
+    const date = ctx.rules.get(req.params.id).pendingAbrogation?.date;
+    const rule = ctx.rules.decideAbrogation(user, req.params.id, parse(suspensionDecisionSchema, req.body));
     // Abrogation à date passée : les obligations émises depuis (jour d'émission à Kinshasa) sont signalées pour examen
     // (jamais annulées d'office).
-    const obligationsToReview = ctx.assessment.obligations
-      .find((o) => o.ruleId === rule.id && kinshasaDay(o.createdAt) >= input.date && o.status !== 'ANNULEE')
-      .map((o) => ({ id: o.id, status: o.status, issuedOn: kinshasaDay(o.createdAt), amount: o.amount }));
+    const obligationsToReview = rule.abrogation && date ? ctx.assessment.obligations
+      .find((o) => o.ruleId === rule.id && kinshasaDay(o.createdAt) >= date && o.status !== 'ANNULEE')
+      .map((o) => ({ id: o.id, status: o.status, issuedOn: kinshasaDay(o.createdAt), amount: o.amount })) : [];
     return { rule, obligationsToReview };
   });
 
@@ -200,10 +210,17 @@ export function registerRuleRoutes(app: FastifyInstance, ctx: AppContext): void 
     return { code: versions[0]?.code, versions };
   });
 
-  app.post<{ Params: { id: string } }>('/v1/legal-instruments/:id/abrogate', async (req) => {
+  app.post<{ Params: { id: string } }>('/v1/legal-instruments/:id/abrogate', async (req, reply) => {
     const user = requireUser(req);
     authorize(user, 'rules:instrument.abrogate');
-    return ctx.rules.abrogateInstrument(user, req.params.id, parse(instrumentAbrogateSchema, req.body));
+    return reply.code(202).send(ctx.rules.abrogateInstrument(user, req.params.id, parse(instrumentAbrogateSchema, req.body)));
+  });
+
+  app.post<{ Params: { id: string } }>('/v1/legal-instruments/:id/abrogation/decide', async (req) => {
+    const user = requireUser(req);
+    authorize(user, 'rules:abrogate.approve');
+    requireAcr(user, ACR.MFA);
+    return ctx.rules.decideInstrumentAbrogation(user, req.params.id, parse(suspensionDecisionSchema, req.body));
   });
 
   // ── Recalcul contrôlé : simulation d'impact → décision motivée → obligations rectificatives ──

@@ -9,12 +9,21 @@ export const EXPORT_KEY_ID = 'mosolo-export-v1';
 
 export type CsvCell = string | number | boolean | null | undefined;
 
+/**
+ * Neutralise les formules des tableurs (injection CSV) : toute cellule commençant par = + - @ tabulation ou retour
+ * chariot est préfixée d'une apostrophe — sauf un nombre décimal pur (« -12,50 », « 3.5 »). Sécurité (12/2026) :
+ * « -1+HYPERLINK(…) » n'est plus exempté (seul /^-?\d+([.,]\d+)?$/ l'est).
+ */
+export function neutraliserCelluleCsv(s: string): string {
+  return /^[=+\-@\t\r]/.test(s) && !/^-?\d+([.,]\d+)?$/.test(s) ? `'${s}` : s;
+}
+
 export function toCsv(columns: string[], rows: CsvCell[][]): string {
   const esc = (v: CsvCell) => {
     if (v === null || v === undefined) return '';
     const s = String(v);
     // Neutralise les formules des tableurs (injection CSV).
-    const safe = /^[=+\-@\t\r]/.test(s) && !/^-?\d/.test(s) ? `'${s}` : s;
+    const safe = neutraliserCelluleCsv(s);
     return /[";\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
   };
   return '﻿' + [columns, ...rows].map((r) => r.map(esc).join(';')).join('\r\n') + '\r\n';
