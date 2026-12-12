@@ -192,6 +192,9 @@ export function buildApp(opts: BuildOptions = {}): FastifyInstance {
   const MODULE_PAR_ROUTE: Record<string, ModuleVerification> = {
     'POST /v1/titres/controles': 'TITRES', 'POST /v1/titres/controles/lots': 'TITRES', 'GET /v1/vehicules/:plaque/titres': 'TITRES',
     'POST /v1/rakapay/wewa/controles': 'RAKAPAY',
+    // Contrôles ajoutés à la liste (audit du 12/12/2026) : le rattachement s'y applique aussi côté serveur.
+    'POST /v1/verticales/avia/ifa/controls': 'VERTICALES', 'POST /v1/verticales/evenements/events/:objectId/controls': 'VERTICALES',
+    'POST /v1/citoyen/transport/controles': 'VEHICULES', 'POST /v1/terrain/lots': 'TERRAIN',
     'POST /v1/vehicules/scan': 'VEHICULES', 'POST /v1/vehicules/scans/:id/decision': 'VEHICULES',
     'GET /v1/parking/control/:plate': 'STATIONNEMENT', 'POST /v1/parking/violations': 'STATIONNEMENT', 'POST /v1/parking/violations/:id/verify': 'STATIONNEMENT',
     'GET /v1/parking/plates/:plate/active-titles': 'STATIONNEMENT',
