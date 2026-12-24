@@ -6,6 +6,8 @@
 #   ./demo.sh status     état des conteneurs et adresse du site
 #   ./demo.sh logs       derniers messages de l'application (aucune clé n'y figure)
 #   ./demo.sh stop       arrêt (les données de démonstration, en mémoire, repartent à zéro au prochain démarrage)
+#   ./demo.sh nginx      VPS qui héberge déjà d'autres sites (24/12/2026) : raccorde MOSOLO au nginx existant (site
+#                        propre à l'adresse de MOSOLO, certificat HTTPS par certbot) sans toucher aux autres sites
 #
 # Les clés des prestataires se placent dans .env (droits 600) ; elles survivent aux redémarrages. Aucune valeur n'est
 # jamais affichée par ce script. Variables : SKIP_PULL=1 (pas de git pull), HEALTH_TIMEOUT=300 (secondes).
@@ -21,7 +23,23 @@ HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-300}"
 etape() { printf '\n==> %s\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
 erreur() { printf 'ERREUR : %s\n' "$*" >&2; }
-compose() { docker compose --project-directory "$DEMO_DIR" -f "$DEMO_DIR/docker-compose.yml" "$@"; }
+# Derrière le serveur web existant (MOSOLO_DERRIERE_PROXY=1) : fichier complémentaire, Caddy non démarré (24/12/2026).
+derriere_proxy() { [[ -f "$ENV_FILE" && "$(lire MOSOLO_DERRIERE_PROXY)" == "1" ]]; }
+compose() {
+  local f=(-f "$DEMO_DIR/docker-compose.yml")
+  if derriere_proxy; then f+=(-f "$DEMO_DIR/docker-compose.proxy.yml"); fi
+  docker compose --project-directory "$DEMO_DIR" "${f[@]}" "$@"
+}
+port_local() { local p; p="$(lire MOSOLO_PORT_LOCAL)"; printf '%s' "${p:-8090}"; }
+# Port 80 ou 443 déjà pris par autre chose que la démonstration MOSOLO (autres sites du VPS) ?
+ports_pris_par_autrui() {
+  command -v ss >/dev/null || return 1
+  local occupe; occupe="$(ss -ltnpH 2>/dev/null | awk '$4 ~ /:(80|443)$/' || true)"
+  [[ -z "$occupe" ]] && return 1
+  # Caddy de la démonstration elle-même : pas « autrui ».
+  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'mosolo-demo-caddy-1'; then return 1; fi
+  return 0
+}
 
 # Lit une variable de .env sans l'afficher.
 lire() { sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1; }
@@ -102,7 +120,17 @@ deployer() {
   etape "Construction de l'image mosolo:demo (plusieurs minutes la première fois)"
   docker build --pull -t mosolo:demo -f "$REPO_ROOT/Dockerfile" "$REPO_ROOT"
   etape "Démarrage"
-  compose up -d --remove-orphans
+  if ! derriere_proxy && ports_pris_par_autrui; then
+    # Ports 80/443 déjà utilisés par d'autres sites : on ne les prend jamais ; MOSOLO passe derrière le serveur existant.
+    ecrire MOSOLO_DERRIERE_PROXY 1
+    info "Ports 80/443 déjà utilisés par d'autres sites : MOSOLO se place derrière le serveur web existant (aucun autre site touché)."
+  fi
+  if derriere_proxy; then
+    docker rm -f mosolo-demo-caddy-1 >/dev/null 2>&1 || true
+    compose up -d --remove-orphans app
+  else
+    compose up -d --remove-orphans
+  fi
   etape "Contrôle de santé (jusqu'à ${HEALTH_TIMEOUT} s)"
   local t=0
   until [[ "$(docker inspect -f '{{.State.Health.Status}}' "$(compose ps -q app)" 2>/dev/null)" == "healthy" ]]; do
@@ -113,15 +141,72 @@ deployer() {
     fi
     sleep 5; t=$((t + 5))
   done
+  if derriere_proxy; then
+    etape "Application en service sur 127.0.0.1:$(port_local) (boucle locale du VPS seulement)"
+    info "Dernière étape, une seule fois : « ./demo.sh nginx » (raccordement au nginx existant + certificat HTTPS)."
+    info "Adresse publique ensuite : $(adresse)"
+    return 0
+  fi
   etape "En service : $(adresse)"
   info "Premier accès : le certificat HTTPS peut prendre une minute."
   info "Webhooks à communiquer : $(adresse)/v1/providers/bitripay/webhooks et $(adresse)/v1/providers/koda/webhooks"
 }
 
+# Raccordement au nginx déjà présent (24/12/2026) : un fichier de site propre à MOSOLO, vérifié par « nginx -t » avant
+# rechargement (sinon rien n'est appliqué), puis certificat HTTPS par certbot pour la seule adresse de MOSOLO.
+raccorder_nginx() {
+  [[ -f "$ENV_FILE" ]] || { erreur "lancer d'abord ./demo.sh"; exit 1; }
+  command -v nginx >/dev/null || { erreur "nginx introuvable sur ce VPS : envoyer la sortie de « ss -ltnp | grep -E ':(80|443) ' » pour un autre raccordement"; exit 1; }
+  local domaine port site
+  domaine="$(lire MOSOLO_DOMAIN)"; port="$(port_local)"
+  [[ -n "$domaine" ]] || { erreur "MOSOLO_DOMAIN vide dans .env"; exit 1; }
+  site="/etc/nginx/sites-available/mosolo-demo.conf"
+  [[ -d /etc/nginx/sites-available ]] || site="/etc/nginx/conf.d/mosolo-demo.conf"
+  etape "Site nginx pour ${domaine} → 127.0.0.1:${port}"
+  # IPv6 seulement si le VPS le prend en charge (sinon nginx refuserait la configuration).
+  local ecoute_ipv6=""; [[ -s /proc/net/if_inet6 ]] && ecoute_ipv6="    listen [::]:80;"
+  local tmp; tmp="$(mktemp)"
+  cat > "$tmp" <<NGINX
+# KINSHASA MOSOLO — démonstration (créé par infra/vps/demo/demo.sh nginx). Ne concerne que ${domaine}.
+server {
+    listen 80;
+${ecoute_ipv6}
+    server_name ${domaine};
+    client_max_body_size 12m;
+    location / {
+        proxy_pass http://127.0.0.1:${port};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        # Adresse réelle du visiteur, remplacée (jamais ajoutée) : le bouclier et les limites s'y fient.
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 120s;
+    }
+}
+NGINX
+  local ancien=""; [[ -f "$site" ]] && ancien="$(mktemp)" && cp "$site" "$ancien"
+  cp "$tmp" "$site"; rm -f "$tmp"
+  [[ "$site" == /etc/nginx/sites-available/* ]] && ln -sf "$site" /etc/nginx/sites-enabled/mosolo-demo.conf
+  if ! nginx -t; then
+    erreur "configuration nginx refusée : rien n'est appliqué, retour à l'état précédent"
+    if [[ -n "$ancien" ]]; then cp "$ancien" "$site"; else rm -f "$site" /etc/nginx/sites-enabled/mosolo-demo.conf; fi
+    exit 1
+  fi
+  systemctl reload nginx
+  etape "Certificat HTTPS (Let's Encrypt) pour ${domaine} seulement"
+  if ! command -v certbot >/dev/null; then apt-get update -qq && apt-get install -y -qq certbot python3-certbot-nginx; fi
+  certbot --nginx -n --agree-tos --redirect -m "$(lire MOSOLO_ACME_EMAIL)" -d "$domaine"
+  etape "En service : $(adresse)"
+}
+
 case "${1:-deploy}" in
   deploy) deployer ;;
+  nginx) raccorder_nginx ;;
   status) compose ps; [[ -f "$ENV_FILE" ]] && info "Adresse : $(adresse)" ;;
   logs) compose logs --tail "${2:-100}" app ;;
   stop) compose down ;;
-  *) erreur "commande inconnue : $1 (deploy | status | logs | stop)"; exit 1 ;;
+  *) erreur "commande inconnue : $1 (deploy | status | logs | stop | nginx)"; exit 1 ;;
 esac

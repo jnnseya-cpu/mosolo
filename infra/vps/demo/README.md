@@ -26,6 +26,21 @@ cd infra/vps/demo && ./demo.sh                        # demande l'e-mail du cert
 Sans nom de domaine, l'adresse est `https://<IP-avec-tirets>.sslip.io` (HTTPS valide, sans achat de domaine). Avec un
 domaine : enregistrement DNS A vers l'IP du VPS, puis `MOSOLO_DOMAIN=demo.mondomaine.cd` dans `.env` et `./demo.sh`.
 
+## VPS qui héberge déjà d'autres sites (24/12/2026)
+
+Si les ports 80 et 443 sont déjà utilisés (autres sites, nginx…), `./demo.sh` ne les prend **jamais** : il le détecte,
+pose `MOSOLO_DERRIERE_PROXY=1` dans `.env` et démarre l'application seule, sur la boucle locale du VPS
+(`127.0.0.1:8090`, réglable par `MOSOLO_PORT_LOCAL`), sans Caddy. Puis, une fois :
+
+```bash
+./demo.sh nginx      # site nginx propre à l'adresse de MOSOLO + certificat HTTPS (certbot), autres sites intacts
+```
+
+Le fichier de site n'est appliqué que si `nginx -t` l'accepte (sinon retour à l'état précédent) ; le certificat ne
+concerne que l'adresse de MOSOLO. L'adresse réelle du visiteur est transmise en remplaçant `X-Forwarded-For` (le
+bouclier et les limites de débit s'y fient). Serveur web autre que nginx : envoyer la sortie de
+`ss -ltnp | grep -E ':(80|443) '` pour un raccordement adapté.
+
 ## Clés BitriPay, KODA et IA (facultatives, durables)
 
 ```bash
@@ -43,6 +58,7 @@ Par prestataire, **toutes** ses clés ou aucune : BitriPay (3), KODA (2) ; IA : 
 ./demo.sh status     # état et adresse
 ./demo.sh logs       # messages de l'application (aucune clé n'y figure)
 ./demo.sh stop       # arrêt
+./demo.sh nginx      # raccordement au nginx existant (VPS partagé avec d'autres sites)
 ```
 
 Sans activité, rien n'est facturé en plus : le prix du VPS est fixe.

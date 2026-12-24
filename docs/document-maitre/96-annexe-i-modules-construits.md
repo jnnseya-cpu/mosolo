@@ -2353,3 +2353,12 @@ seulement) ; dépendances de production : 0. Analyse CodeQL du commit : aucun si
 examinées le 01/12/2026, scripts et tests).
 Tests : `securite-mandats`, `securite-delegations`, `securite-donnees-canaux`, `bouclier` (complétés) et les suites
 modifiées par les correctifs ; `frontend/test/securite-traduction-donnees.test.ts`.
+
+**Complément du 24/12/2026 — démonstration sur un VPS partagé.** Le VPS du maître d'ouvrage héberge déjà d'autres sites
+(ports 80 et 443 occupés). `infra/vps/demo/demo.sh` ne prend alors jamais ces ports : il passe en mode « derrière le
+serveur existant » (`MOSOLO_DERRIERE_PROXY=1`, application sur `127.0.0.1:8090`, Caddy non démarré,
+`docker-compose.proxy.yml`) et `./demo.sh nginx` crée un site nginx propre à l'adresse de MOSOLO (validé par
+`nginx -t`, retour arrière sinon) avec un certificat HTTPS pour cette seule adresse ; aucun autre site touché. Le mode
+Caddy d'origine reste celui d'un VPS dédié. Image de démonstration construite et démarrée avec succès (mot de passe
+d'accès exigé, API et écrans opérationnels).
+
