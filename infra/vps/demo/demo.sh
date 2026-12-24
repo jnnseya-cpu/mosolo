@@ -129,6 +129,9 @@ deployer() {
   if [[ "${SKIP_PULL:-0}" != "1" ]]; then
     etape "Mise à jour du code (git pull)"
     git -C "$REPO_ROOT" pull --ff-only
+    # Le script vient peut-être d'être mis à jour : bash exécute encore l'ancienne version déjà lue. On relance la
+    # nouvelle (sans nouveau git pull) pour que la mise à jour s'applique dès ce passage (24/12/2026).
+    SKIP_PULL=1 exec "$DEMO_DIR/demo.sh" deploy
   fi
   etape "Construction de l'image mosolo:demo (plusieurs minutes la première fois)"
   docker build --pull -t mosolo:demo -f "$REPO_ROOT/Dockerfile" "$REPO_ROOT"
