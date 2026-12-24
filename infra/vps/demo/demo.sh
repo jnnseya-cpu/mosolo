@@ -30,7 +30,14 @@ compose() {
   if derriere_proxy; then f+=(-f "$DEMO_DIR/docker-compose.proxy.yml"); fi
   docker compose --project-directory "$DEMO_DIR" "${f[@]}" "$@"
 }
-port_local() { local p; p="$(lire MOSOLO_PORT_LOCAL)"; printf '%s' "${p:-8090}"; }
+port_local() { local p; p="$(lire MOSOLO_PORT_LOCAL)"; printf '%s' "${p:-8095}"; }
+# Premier port local libre à partir de 8095 (d'autres sites du VPS utilisent déjà 8090, 3001…), mémorisé dans .env.
+choisir_port_local() {
+  [[ -n "$(lire MOSOLO_PORT_LOCAL)" ]] && return 0
+  local p=8095
+  while ss -ltnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${p}$"; do p=$((p + 1)); done
+  ecrire MOSOLO_PORT_LOCAL "$p"
+}
 # Port 80 ou 443 déjà pris par autre chose que la démonstration MOSOLO (autres sites du VPS) ?
 ports_pris_par_autrui() {
   command -v ss >/dev/null || return 1
@@ -126,6 +133,7 @@ deployer() {
     info "Ports 80/443 déjà utilisés par d'autres sites : MOSOLO se place derrière le serveur web existant (aucun autre site touché)."
   fi
   if derriere_proxy; then
+    choisir_port_local
     docker rm -f mosolo-demo-caddy-1 >/dev/null 2>&1 || true
     compose up -d --remove-orphans app
   else

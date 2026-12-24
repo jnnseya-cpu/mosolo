@@ -2356,7 +2356,7 @@ modifiées par les correctifs ; `frontend/test/securite-traduction-donnees.test.
 
 **Complément du 24/12/2026 — démonstration sur un VPS partagé.** Le VPS du maître d'ouvrage héberge déjà d'autres sites
 (ports 80 et 443 occupés). `infra/vps/demo/demo.sh` ne prend alors jamais ces ports : il passe en mode « derrière le
-serveur existant » (`MOSOLO_DERRIERE_PROXY=1`, application sur `127.0.0.1:8090`, Caddy non démarré,
+serveur existant » (`MOSOLO_DERRIERE_PROXY=1`, application sur le premier port local libre à partir de 8095, Caddy non démarré,
 `docker-compose.proxy.yml`) et `./demo.sh nginx` crée un site nginx propre à l'adresse de MOSOLO (validé par
 `nginx -t`, retour arrière sinon) avec un certificat HTTPS pour cette seule adresse ; aucun autre site touché. Le mode
 Caddy d'origine reste celui d'un VPS dédié. Image de démonstration construite et démarrée avec succès (mot de passe

@@ -1,11 +1,11 @@
 # =====================================================================================================================
 # KINSHASA MOSOLO — démonstration DERRIÈRE le serveur web déjà présent sur le VPS (24/12/2026).
 # Quand d'autres sites occupent déjà les ports 80 et 443, MOSOLO ne les prend pas : Caddy n'est pas démarré et
-# l'application n'écoute que sur la boucle locale (127.0.0.1:MOSOLO_PORT_LOCAL, 8090 par défaut). Le serveur web existant
+# l'application n'écoute que sur la boucle locale (127.0.0.1:MOSOLO_PORT_LOCAL, premier port libre à partir de 8095). Le serveur web existant
 # (nginx…) transmet l'adresse de MOSOLO vers ce port — `./demo.sh nginx` prépare ce raccordement. Aucun autre site touché.
 # Activé par MOSOLO_DERRIERE_PROXY=1 dans .env (posé par ./demo.sh quand le port 80 est déjà pris).
 # =====================================================================================================================
 services:
   app:
     ports:
-      - "127.0.0.1:${MOSOLO_PORT_LOCAL:-8090}:8080"
+      - "127.0.0.1:${MOSOLO_PORT_LOCAL:-8095}:8080"

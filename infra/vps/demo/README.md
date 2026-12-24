@@ -30,7 +30,7 @@ domaine : enregistrement DNS A vers l'IP du VPS, puis `MOSOLO_DOMAIN=demo.mondom
 
 Si les ports 80 et 443 sont déjà utilisés (autres sites, nginx…), `./demo.sh` ne les prend **jamais** : il le détecte,
 pose `MOSOLO_DERRIERE_PROXY=1` dans `.env` et démarre l'application seule, sur la boucle locale du VPS
-(`127.0.0.1:8090`, réglable par `MOSOLO_PORT_LOCAL`), sans Caddy. Puis, une fois :
+(premier port libre à partir de `127.0.0.1:8095`, mémorisé dans `MOSOLO_PORT_LOCAL`), sans Caddy. Puis, une fois :
 
 ```bash
 ./demo.sh nginx      # site nginx propre à l'adresse de MOSOLO + certificat HTTPS (certbot), autres sites intacts
