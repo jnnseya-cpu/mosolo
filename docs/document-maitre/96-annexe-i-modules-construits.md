@@ -2360,5 +2360,7 @@ serveur existant » (`MOSOLO_DERRIERE_PROXY=1`, application sur le premier port 
 `docker-compose.proxy.yml`) et `./demo.sh nginx` crée un site nginx propre à l'adresse de MOSOLO (validé par
 `nginx -t`, retour arrière sinon) avec un certificat HTTPS pour cette seule adresse ; aucun autre site touché. Le mode
 Caddy d'origine reste celui d'un VPS dédié. Image de démonstration construite et démarrée avec succès (mot de passe
-d'accès exigé, API et écrans opérationnels).
+d'accès exigé, API et écrans opérationnels). Variante pour des sites servis par un conteneur Caddy partagé : `./demo.sh caddy` (réseau commun, bloc ajouté pour la
+seule adresse de MOSOLO, copie de sauvegarde, validation par Caddy, retour arrière à l'identique en cas de refus —
+essai de retour arrière réussi), port local choisi libre à partir de 8095.
 

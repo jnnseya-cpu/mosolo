@@ -38,7 +38,15 @@ pose `MOSOLO_DERRIERE_PROXY=1` dans `.env` et démarre l'application seule, sur 
 
 Le fichier de site n'est appliqué que si `nginx -t` l'accepte (sinon retour à l'état précédent) ; le certificat ne
 concerne que l'adresse de MOSOLO. L'adresse réelle du visiteur est transmise en remplaçant `X-Forwarded-For` (le
-bouclier et les limites de débit s'y fient). Serveur web autre que nginx : envoyer la sortie de
+bouclier et les limites de débit s'y fient). Autres sites servis par un **conteneur Caddy partagé** (cas du VPS du maître d'ouvrage, `app-caddy-1`) :
+
+```bash
+./demo.sh caddy      # le conteneur MOSOLO rejoint le réseau de ce Caddy ; un bloc pour l'adresse de MOSOLO est ajouté
+                     # à la fin de son Caddyfile (copie de sauvegarde, « caddy validate », retour arrière sinon), rechargement
+```
+
+Retrait : supprimer le bloc « KINSHASA MOSOLO — démonstration » du Caddyfile partagé puis recharger ce Caddy.
+Autre serveur web : envoyer la sortie de
 `ss -ltnp | grep -E ':(80|443) '` pour un raccordement adapté.
 
 ## Clés BitriPay, KODA et IA (facultatives, durables)
@@ -59,6 +67,7 @@ Par prestataire, **toutes** ses clés ou aucune : BitriPay (3), KODA (2) ; IA : 
 ./demo.sh logs       # messages de l'application (aucune clé n'y figure)
 ./demo.sh stop       # arrêt
 ./demo.sh nginx      # raccordement au nginx existant (VPS partagé avec d'autres sites)
+./demo.sh caddy      # raccordement au conteneur Caddy partagé (VPS partagé avec d'autres sites)
 ```
 
 Sans activité, rien n'est facturé en plus : le prix du VPS est fixe.

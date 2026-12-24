@@ -8,6 +8,8 @@
 #   ./demo.sh stop       arrêt (les données de démonstration, en mémoire, repartent à zéro au prochain démarrage)
 #   ./demo.sh nginx      VPS qui héberge déjà d'autres sites (24/12/2026) : raccorde MOSOLO au nginx existant (site
 #                        propre à l'adresse de MOSOLO, certificat HTTPS par certbot) sans toucher aux autres sites
+#   ./demo.sh caddy      idem quand les autres sites passent par un conteneur Caddy partagé : un bloc pour l'adresse de
+#                        MOSOLO seulement (copie de sauvegarde, validation par Caddy, retour arrière sinon)
 #
 # Les clés des prestataires se placent dans .env (droits 600) ; elles survivent aux redémarrages. Aucune valeur n'est
 # jamais affichée par ce script. Variables : SKIP_PULL=1 (pas de git pull), HEALTH_TIMEOUT=300 (secondes).
@@ -40,11 +42,15 @@ choisir_port_local() {
 }
 # Port 80 ou 443 déjà pris par autre chose que la démonstration MOSOLO (autres sites du VPS) ?
 ports_pris_par_autrui() {
+  # Un autre conteneur (hors démonstration MOSOLO) publie 80 ou 443 : autres sites.
+  if docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | awk '$1 !~ /^mosolo-demo-/ && $0 ~ /:(80|443)->/ {f=1} END {exit !f}'; then
+    return 0
+  fi
   command -v ss >/dev/null || return 1
   local occupe; occupe="$(ss -ltnpH 2>/dev/null | awk '$4 ~ /:(80|443)$/' || true)"
   [[ -z "$occupe" ]] && return 1
-  # Caddy de la démonstration elle-même : pas « autrui ».
-  if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'mosolo-demo-caddy-1'; then return 1; fi
+  # Ports tenus par le Caddy de la démonstration lui-même (qui les publie vraiment) : pas « autrui ».
+  if docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | awk '$1 == "mosolo-demo-caddy-1" && $0 ~ /:443->/ {f=1} END {exit !f}'; then return 1; fi
   return 0
 }
 
@@ -151,13 +157,81 @@ deployer() {
   done
   if derriere_proxy; then
     etape "Application en service sur 127.0.0.1:$(port_local) (boucle locale du VPS seulement)"
-    info "Dernière étape, une seule fois : « ./demo.sh nginx » (raccordement au nginx existant + certificat HTTPS)."
+    local cp; cp="$(caddy_partage)"
+    if [[ -n "$cp" ]]; then
+      joindre_caddy_partage "$cp" >/dev/null || true
+      info "Les autres sites passent par le conteneur Caddy « ${cp} »."
+      info "Dernière étape, une seule fois : « ./demo.sh caddy » (bloc pour l'adresse de MOSOLO + certificat HTTPS)."
+    else
+      info "Dernière étape, une seule fois : « ./demo.sh nginx » (raccordement au nginx existant + certificat HTTPS)."
+    fi
     info "Adresse publique ensuite : $(adresse)"
     return 0
   fi
   etape "En service : $(adresse)"
   info "Premier accès : le certificat HTTPS peut prendre une minute."
   info "Webhooks à communiquer : $(adresse)/v1/providers/bitripay/webhooks et $(adresse)/v1/providers/koda/webhooks"
+}
+
+# Conteneur Caddy partagé qui tient le port 443 (autres sites du VPS), hors démonstration MOSOLO elle-même.
+caddy_partage() {
+  docker ps --format '{{.Names}} {{.Image}} {{.Ports}}' 2>/dev/null \
+    | awk '$2 ~ /caddy/ && $0 ~ /:443->/ && $1 != "mosolo-demo-caddy-1" {print $1; exit}'
+}
+# Le conteneur de MOSOLO rejoint le réseau du Caddy partagé (nom stable « mosolo-demo-app ») — à chaque déploiement.
+joindre_caddy_partage() {
+  local c="$1" reseau
+  reseau="$(docker inspect "$c" --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' | awk '{print $1}')"
+  [[ -n "$reseau" ]] || return 1
+  docker network connect --alias mosolo-demo-app "$reseau" "$(compose ps -q app)" 2>/dev/null || true
+  printf '%s' "$reseau"
+}
+
+# Raccordement à un Caddy partagé (24/12/2026) : un bloc ajouté À LA FIN de son Caddyfile pour l'adresse de MOSOLO
+# seulement ; copie de sauvegarde, écriture en place (le fichier monté garde son inode), « caddy validate » puis
+# « caddy reload » ; au moindre refus, le Caddyfile d'origine est remis tel quel. Les autres sites ne changent pas.
+raccorder_caddy() {
+  [[ -f "$ENV_FILE" ]] || { erreur "lancer d'abord ./demo.sh"; exit 1; }
+  local c fichier domaine reseau sauvegarde
+  c="$(caddy_partage)"
+  [[ -n "$c" ]] || { erreur "aucun conteneur Caddy partagé sur le port 443"; exit 1; }
+  fichier="$(docker inspect "$c" --format '{{range .Mounts}}{{if eq .Destination "/etc/caddy/Caddyfile"}}{{.Source}}{{end}}{{end}}')"
+  [[ -n "$fichier" && -f "$fichier" ]] || { erreur "Caddyfile de ${c} introuvable sur le VPS"; exit 1; }
+  domaine="$(lire MOSOLO_DOMAIN)"
+  [[ -n "$domaine" ]] || { erreur "MOSOLO_DOMAIN vide dans .env"; exit 1; }
+  etape "Réseau : le conteneur MOSOLO rejoint celui de ${c}"
+  reseau="$(joindre_caddy_partage "$c")" || { erreur "réseau de ${c} introuvable"; exit 1; }
+  info "réseau ${reseau}, nom interne mosolo-demo-app"
+  if grep -q "^# KINSHASA MOSOLO — démonstration (demo.sh caddy)" "$fichier"; then
+    info "bloc MOSOLO déjà présent dans ${fichier} : aucun ajout"
+  else
+    etape "Ajout du bloc ${domaine} à la fin de ${fichier} (copie de sauvegarde d'abord)"
+    sauvegarde="${fichier}.avant-mosolo-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$fichier" "$sauvegarde"
+    info "copie : ${sauvegarde}"
+    cat >> "$fichier" <<CADDY
+
+# KINSHASA MOSOLO — démonstration (demo.sh caddy). Ne concerne que ${domaine} ; retrait : supprimer ce bloc.
+${domaine} {
+	encode zstd gzip
+	reverse_proxy mosolo-demo-app:8080
+}
+CADDY
+    if ! docker exec "$c" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
+      erreur "Caddy refuse la configuration : Caddyfile d'origine remis tel quel, rien n'a changé pour les autres sites"
+      cat "$sauvegarde" > "$fichier"
+      docker exec "$c" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 | tail -3 >&2 || true
+      exit 1
+    fi
+  fi
+  etape "Rechargement de ${c} (sans coupure des autres sites)"
+  if ! docker exec -w /etc/caddy "$c" caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile; then
+    erreur "rechargement refusé : Caddyfile d'origine remis"
+    [[ -n "${sauvegarde:-}" ]] && cat "$sauvegarde" > "$fichier"
+    exit 1
+  fi
+  etape "En service : $(adresse)"
+  info "Premier accès : le certificat HTTPS peut prendre une minute."
 }
 
 # Raccordement au nginx déjà présent (24/12/2026) : un fichier de site propre à MOSOLO, vérifié par « nginx -t » avant
@@ -213,8 +287,9 @@ NGINX
 case "${1:-deploy}" in
   deploy) deployer ;;
   nginx) raccorder_nginx ;;
+  caddy) raccorder_caddy ;;
   status) compose ps; [[ -f "$ENV_FILE" ]] && info "Adresse : $(adresse)" ;;
   logs) compose logs --tail "${2:-100}" app ;;
   stop) compose down ;;
-  *) erreur "commande inconnue : $1 (deploy | status | logs | stop | nginx)"; exit 1 ;;
+  *) erreur "commande inconnue : $1 (deploy | status | logs | stop | nginx | caddy)"; exit 1 ;;
 esac
